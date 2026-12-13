@@ -1,0 +1,33 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & Local Env
+.env
+.env.*
+!.env.example
+cookies.txt
+*.cookies
+worker/.dev.vars
+worker/.wrangler/
+worker/node_modules/
+
+# Temporary / Rendered Media (Zero-Artifact Policy)
+tmp/
+out/
+output/
+/tmp/job/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.mp3
+!assets/sfx/*.wav
+!assets/bgm/*.wav
+*.ass
+*.srt

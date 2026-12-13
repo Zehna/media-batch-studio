@@ -1,0 +1,328 @@
+"""Comprehensive Unit & End-to-End Pipeline Tests for Media Batch Studio."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import subprocess
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+from docx import Document
+
+from src.director import direct_video_cues, snap_to_word_boundaries
+from src.editor.ffprobe_utils import measure_loudness, probe_media, run_ffmpeg
+from src.editor.kinetic_captions import (
+    generate_kinetic_ass,
+    group_words_into_chunks,
+    hex_to_ass_bgr,
+)
+from src.editor.master_render import master_render_clip
+from src.editor.silence_cut import cut_dead_air, remap_timestamp
+from src.editor.smart_crop import smart_reframe_video
+from src.models import CampaignRules, SfxCue, WordToken, ZoomCue
+from src.rule_parser import parse_campaign_rules
+from src.security import (
+    SensitiveRedactor,
+    cleanup_job_workdir,
+    verify_allowed_chat_id,
+    verify_dispatch_hmac,
+)
+from src.thread_generator import generate_thread_posts
+from src.validator import validate_clip, validate_thread
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ASSETS_DIR = PROJECT_ROOT / "assets"
+
+
+def test_security_chat_id_and_hmac(tmp_path: Path) -> None:
+    assert verify_allowed_chat_id("123456", "123456, 98765")
+    assert verify_allowed_chat_id("98765", "123456, 98765")
+    assert not verify_allowed_chat_id("11111", "123456, 98765")
+    assert not verify_allowed_chat_id("", "123456")
+
+    secret = "super_shared_secret"
+    ts = str(int(time.time()))
+    drive_url = "https://drive.google.com/drive/folders/abc123"
+    sig = hmac.new(secret.encode(), f"123456:{ts}:{drive_url}".encode(), hashlib.sha256).hexdigest()
+
+    assert verify_dispatch_hmac("123456", ts, drive_url, sig, secret)
+    assert not verify_dispatch_hmac("123456", ts, drive_url + "x", sig, secret)
+    assert not verify_dispatch_hmac("123456", str(int(ts) - 9999), drive_url, sig, secret)
+
+    redactor = SensitiveRedactor()
+    redactor.register(drive_url)
+    rec = logging.LogRecord("t", logging.INFO, "", 0, f"Downloading {drive_url}", (), None)
+    redactor.filter(rec)
+    assert "abc123" not in rec.msg
+    assert "[REDACTED]" in rec.msg
+
+    junk = tmp_path / "job"
+    junk.mkdir()
+    (junk / "temp.mp4").write_bytes(b"123")
+    cleanup_job_workdir(junk)
+    assert not junk.exists()
+
+
+def test_rule_parser_docx_and_txt(tmp_path: Path) -> None:
+    docx_path = tmp_path / "brief.docx"
+    doc = Document()
+    doc.add_paragraph("Campaign Edukasi Keuangan 2026 untuk TikTok dan IG Reels.")
+    doc.add_paragraph("Durasi 15-45 detik. Dilarang: judol, pinjol.")
+    doc.save(docx_path)
+
+    txt_path = tmp_path / "notes.txt"
+    txt_path.write_text("Wajib mention @brandresmi dan hashtag #CerdasFinansial #clip", encoding="utf-8")
+
+    logo_path = tmp_path / "brand_logo.png"
+    Image.new("RGBA", (120, 60), (255, 212, 0, 255)).save(logo_path)
+
+    rules = parse_campaign_rules(
+        brief_docs=[docx_path, txt_path],
+        telegram_brief="Tambahkan #HematMulaiSekarang",
+        logo_files=[logo_path],
+        requested_mode="clip",
+        available_luts=["slay-04-film.cube", "slay-05-portrait.cube"],
+    )
+    assert rules.mode == "clip"
+    assert "tiktok" in rules.platform_targets
+    assert "ig_reels" in rules.platform_targets
+    assert "#CerdasFinansial" in rules.required_hashtags
+    assert "#HematMulaiSekarang" in rules.required_hashtags
+    assert "#clip" not in rules.required_hashtags
+    assert "@brandresmi" in rules.required_mentions
+    assert "judol" in rules.forbidden_words
+    assert rules.min_duration_sec == 15.0
+    assert rules.max_duration_sec == 45.0
+    assert rules.watermark_filename == "brand_logo.png"
+
+
+def test_word_snapping_and_remap() -> None:
+    words = [
+        WordToken(word="Jangan", start=10.0, end=10.4),
+        WordToken(word="salah", start=10.5, end=10.9),
+        WordToken(word="langkah", start=11.0, end=11.6),
+    ]
+    s, e = snap_to_word_boundaries(10.0, 11.6, words, total_duration=30.0)
+    assert s == 9.8
+    assert e == 11.9
+
+    kept = [(0.0, 2.0), (4.0, 7.0)]
+    assert remap_timestamp(1.5, kept) == 1.5
+    assert remap_timestamp(3.0, kept) == 2.0
+    assert remap_timestamp(5.5, kept) == 3.5
+
+
+def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
+    assert hex_to_ass_bgr("#FFD400") == "&H0000D4FF"
+    words = [
+        WordToken(word="Alasan", start=0.1, end=0.5),
+        WordToken(word="orang", start=0.55, end=0.9),
+        WordToken(word="gagal", start=0.95, end=1.4),
+        WordToken(word="nabung", start=1.5, end=1.9),
+    ]
+    chunks = group_words_into_chunks(words, max_words=3)
+    assert len(chunks) == 2
+    assert len(chunks[0]) == 3
+
+    ass_single = tmp_path / "single.ass"
+    generate_kinetic_ass(words, ass_single, keywords_highlight=["gagal"], split_screen=False)
+    content = ass_single.read_text(encoding="utf-8")
+    assert "PlayResX: 1080" in content
+    assert "PlayResY: 1920" in content
+    assert ",44,140,540,1" in content
+    assert r"\fscx115\fscy115" in content
+    assert "&H0000D4FF" in content
+
+    ass_split = tmp_path / "split.ass"
+    generate_kinetic_ass(words, ass_split, split_screen=True)
+    assert r"\pos(492,960)" in ass_split.read_text(encoding="utf-8")
+
+
+def test_thread_generator_and_validator() -> None:
+    rules = CampaignRules(
+        mode="thread",
+        required_hashtags=["#CerdasFinansial"],
+        required_mentions=["@brandresmi"],
+        forbidden_words=["judol"],
+        campaign_summary="Cara mengatur cashflow bulanan tanpa stres.",
+    )
+    plan = generate_thread_posts(rules)
+    report = validate_thread(plan, rules)
+    assert report.passed, f"Thread validation errors: {report.errors}"
+    assert 3 <= len(plan.posts) <= 5
+
+
+def test_end_to_end_render_pipeline_smoke(tmp_path: Path) -> None:
+    """
+    Generate a real 1280x720 16:9 test video (6.5s with a 1.2s mid-silence gap) + logo PNG,
+    then run silence_cut -> smart_reframe -> kinetic_captions -> master_render -> validate_clip.
+    """
+    raw_mp4 = tmp_path / "source_16x9.mp4"
+    silent_mp4 = tmp_path / "silent_16x9.mp4"
+    audio_wav = tmp_path / "voice.wav"
+
+    fps = 24
+    dur = 6.5
+    n_frames = int(fps * dur)
+    writer = cv2.VideoWriter(
+        str(silent_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (1280, 720)
+    )
+    for i in range(n_frames):
+        frame = np.full((720, 1280, 3), (28, 36, 52), dtype=np.uint8)
+        # Simulated warm studio gradient + speaker silhouette
+        cx = 420 if i < n_frames // 2 else 860
+        cv2.circle(frame, (cx, 280), 95, (210, 175, 150), -1)
+        cv2.ellipse(frame, (cx, 540), (160, 210), 0, 0, 360, (60, 80, 110), -1)
+        writer.write(frame)
+    writer.release()
+
+    # Build synthetic speech-like waveform: [0-2.5s tone] + [2.5-3.7s silence] + [3.7-6.5s tone]
+    sr = 48000
+    t = np.arange(int(dur * sr)) / sr
+    voice = 0.25 * np.sin(2 * np.pi * 220.0 * t) + 0.12 * np.sin(2 * np.pi * 440.0 * t)
+    mask = np.where((t >= 2.5) & (t <= 3.7), 0.0, 1.0)
+    pcm = np.clip(voice * mask * 32767.0, -32767, 32767).astype(np.int16)
+    import wave
+
+    with wave.open(str(audio_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    run_ffmpeg(
+        [
+            "-i",
+            str(silent_mp4),
+            "-i",
+            str(audio_wav),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(raw_mp4),
+        ]
+    )
+
+    logo_png = tmp_path / "logo.png"
+    img = Image.new("RGBA", (180, 60), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, 179, 59], radius=12, fill=(255, 212, 0, 235))
+    d.text((22, 20), "BRAND", fill=(15, 15, 15, 255))
+    img.save(logo_png)
+
+    rules = CampaignRules(
+        min_duration_sec=3.0,
+        max_duration_sec=15.0,
+        required_hashtags=["#Edukasi"],
+        required_mentions=["@brand"],
+        forbidden_words=["terlarang"],
+        preferred_lut="slay-04-film.cube",
+    )
+    words = [
+        WordToken(word="Ini", start=0.2, end=0.5),
+        WordToken(word="rahasia", start=0.55, end=1.0),
+        WordToken(word="penting", start=1.05, end=1.5),
+        WordToken(word="yang", start=1.55, end=1.8),
+        WordToken(word="wajib", start=1.85, end=2.2),
+        WordToken(word="kamu", start=3.8, end=4.2),
+        WordToken(word="terapkan", start=4.25, end=4.8),
+        WordToken(word="sekarang", start=4.85, end=5.4),
+    ]
+    cue_sheet = direct_video_cues(words, dur, rules)
+
+    cut_mp4 = tmp_path / "cut.mp4"
+    cut_res = cut_dead_air(raw_mp4, cut_mp4, margin_sec=0.15, audio_threshold=0.04)
+    assert cut_res.cut_duration < cut_res.original_duration
+
+    reframed_mp4 = tmp_path / "reframed.mp4"
+    remapped_zooms = [ZoomCue(time=1.0, scale=1.12, duration=1.5)]
+    crop_res = smart_reframe_video(
+        cut_mp4, reframed_mp4, framing_mode="auto_asd", zoom_cues=remapped_zooms
+    )
+    reframed_info = probe_media(reframed_mp4)
+    assert reframed_info.width == 1080
+    assert reframed_info.height == 1920
+
+    cut_words = [
+        WordToken(word="Ini", start=0.1, end=0.5),
+        WordToken(word="rahasia", start=0.55, end=1.1),
+        WordToken(word="penting", start=1.15, end=1.7),
+        WordToken(word="wajib", start=2.2, end=2.7),
+        WordToken(word="dicoba", start=2.75, end=3.3),
+    ]
+    ass_path = tmp_path / "captions.ass"
+    generate_kinetic_ass(
+        cut_words,
+        ass_path,
+        keywords_highlight=["rahasia", "penting"],
+        split_screen=crop_res.used_split_screen,
+    )
+
+    final_mp4 = tmp_path / "final.mp4"
+    master_render_clip(
+        reframed_video=reframed_mp4,
+        ass_path=ass_path,
+        cue_sheet=cue_sheet,
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path,
+        output_mp4=final_mp4,
+        logo_path=logo_png,
+        sfx_cues=[
+            SfxCue(time=0.0, type="whoosh_soft", gain_db=-14.0),
+            SfxCue(time=0.2, type="pop_accent", gain_db=-12.0),
+        ],
+    )
+
+    report = validate_clip(
+        final_mp4,
+        "Pelajari rahasia penting ini sekarang #Edukasi @brand",
+        rules,
+        cue_sheet=cue_sheet,
+        check_loudness=True,
+    )
+    assert report.passed, f"Clip validation errors: {report.errors}"
+    assert report.metrics["width"] == 1080
+    assert report.metrics["height"] == 1920
+    assert report.metrics["video_codec"] == "h264"
+    assert report.metrics["audio_codec"] == "aac"
+    lufs, tp = measure_loudness(final_mp4)
+    assert lufs is not None and -17.5 <= lufs <= -11.5
+    assert tp is not None and tp <= -0.5
+
+    # Verify visual frames are non-black and show expected 1080x1920 dimensions
+    probe_frame = tmp_path / "frame_hook.png"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            "1.0",
+            "-i",
+            str(final_mp4),
+            "-frames:v",
+            "1",
+            str(probe_frame),
+        ],
+        check=True,
+    )
+    arr = cv2.imread(str(probe_frame))
+    assert arr is not None and arr.shape == (1920, 1080, 3)
+    assert float(np.mean(arr)) > 5.0
+
+    # Verify animated progress bar at t=1.0s is partially filled inside safe zone (x=44..940, y=252..255)
+    bar_slice = arr[254, 44:940]
+    lit_px = int((bar_slice[:, 2] > 160).sum())
+    assert 80 <= lit_px <= 450, f"Unexpected progress bar width at t=1.0s: {lit_px}px"

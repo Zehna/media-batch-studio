@@ -1,0 +1,466 @@
+"""Smart 9:16 Active Speaker Framing, Instant Snap-Cuts, 2-Speaker Split-Screen & Punch-In Zoom."""
+from __future__ import annotations
+
+import logging
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.editor.ffprobe_utils import probe_media
+from src.models import FramingMode, ZoomCue
+
+logger = logging.getLogger(__name__)
+
+OUT_W = 1080
+OUT_H = 1920
+HEADROOM_CY = 0.42
+
+
+@dataclass
+class FaceBox:
+    cx: float
+    cy: float
+    w: float
+    h: float
+    mouth_energy: float = 0.0
+
+
+@dataclass
+class SmartCropResult:
+    output_video: Path
+    used_split_screen: bool
+    scene_cuts: int
+
+
+def detect_scene_cuts(video_path: Path, threshold: float = 27.0) -> list[int]:
+    """Detect camera cut frame indices using PySceneDetect (ContentDetector) or HSV diff fallback."""
+    try:
+        from scenedetect import ContentDetector, detect
+
+        scene_list = detect(str(video_path), ContentDetector(threshold=threshold))
+        cuts = sorted({int(s[0].get_frames()) for s in scene_list if s[0].get_frames() > 0})
+        return cuts
+    except Exception as exc:
+        logger.info("PySceneDetect fallback (%s)", type(exc).__name__)
+
+    cap = cv2.VideoCapture(str(video_path))
+    cuts: list[int] = []
+    prev_hist = None
+    idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if idx % 3 == 0:
+            small = cv2.resize(frame, (160, 90))
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            if prev_hist is not None:
+                diff = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
+                if diff > 0.36:
+                    cuts.append(idx)
+            prev_hist = hist
+        idx += 1
+    cap.release()
+    return cuts
+
+
+def _extract_audio_rms_per_frame(video_path: Path, fps: float, total_frames: int) -> np.ndarray:
+    """Compute normalized per-frame audio RMS energy via FFmpeg PCM pipe."""
+    sr = 16000
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=60)
+        pcm = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        return np.ones(total_frames, dtype=np.float32)
+
+    if pcm.size == 0:
+        return np.ones(total_frames, dtype=np.float32)
+
+    samples_per_frame = max(1, int(sr / max(1.0, fps)))
+    rms = np.zeros(total_frames, dtype=np.float32)
+    for i in range(total_frames):
+        a = i * samples_per_frame
+        b = min(pcm.size, a + samples_per_frame)
+        if b > a:
+            rms[i] = float(np.sqrt(np.mean(pcm[a:b] ** 2)))
+    mx = float(np.max(rms)) if rms.size else 1.0
+    if mx > 1e-6:
+        rms /= mx
+    return rms
+
+
+class _FaceMouthTracker:
+    """Lightweight CPU YuNet (OpenCV 4/5) + Haar fallback + mouth-motion activity detector."""
+
+    def __init__(self) -> None:
+        self.yunet = None
+        self.yunet_size: tuple[int, int] | None = None
+        self.yunet_model = (
+            Path(__file__).resolve().parent.parent.parent
+            / "assets"
+            / "models"
+            / "face_detection_yunet_2023mar.onnx"
+        )
+        self.frontal = None
+        self.profile = None
+        cascade_cls = getattr(cv2, "CascadeClassifier", None)
+        if cascade_cls is not None and hasattr(cv2, "data"):
+            base = Path(cv2.data.haarcascades)
+            f_xml = base / "haarcascade_frontalface_default.xml"
+            p_xml = base / "haarcascade_profileface.xml"
+            if f_xml.exists():
+                self.frontal = cascade_cls(str(f_xml))
+            if p_xml.exists():
+                self.profile = cascade_cls(str(p_xml))
+        self.prev_gray: np.ndarray | None = None
+
+    def detect(self, frame_bgr: np.ndarray, scale_down: float = 0.5) -> list[FaceBox]:
+        h, w = frame_bgr.shape[:2]
+        sw, sh = max(64, int(w * scale_down)), max(64, int(h * scale_down))
+        small = cv2.resize(frame_bgr, (sw, sh))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+        boxes: list[tuple[int, int, int, int]] = []
+        if self.yunet_model.exists() and hasattr(cv2, "FaceDetectorYN"):
+            if self.yunet is None:
+                self.yunet = cv2.FaceDetectorYN.create(
+                    str(self.yunet_model), "", (sw, sh), 0.60, 0.3, 50
+                )
+                self.yunet_size = (sw, sh)
+            elif self.yunet_size != (sw, sh):
+                self.yunet.setInputSize((sw, sh))
+                self.yunet_size = (sw, sh)
+            _, y_faces = self.yunet.detect(small)
+            if y_faces is not None:
+                for row in y_faces:
+                    x, y, bw, bh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                    if bw > 8 and bh > 8:
+                        boxes.append((max(0, x), max(0, y), bw, bh))
+
+        if not boxes and self.frontal is not None:
+            eq = cv2.equalizeHist(gray)
+            raw = self.frontal.detectMultiScale(
+                eq, scaleFactor=1.15, minNeighbors=4, minSize=(int(sw * 0.06), int(sh * 0.06))
+            )
+            boxes = [tuple(map(int, b)) for b in raw]
+            if not boxes and self.profile is not None:
+                prof = self.profile.detectMultiScale(
+                    eq, scaleFactor=1.18, minNeighbors=4, minSize=(int(sw * 0.06), int(sh * 0.06))
+                )
+                boxes = [tuple(map(int, b)) for b in prof]
+
+        faces: list[FaceBox] = []
+        for x, y, bw, bh in boxes:
+            # Mouth ROI = lower 38% of face bounding box
+            my0 = y + int(bh * 0.62)
+            my1 = min(sh, y + bh)
+            mx0 = x + int(bw * 0.22)
+            mx1 = min(sw, x + int(bw * 0.78))
+            motion = 0.0
+            if self.prev_gray is not None and my1 > my0 and mx1 > mx0:
+                diff = cv2.absdiff(gray[my0:my1, mx0:mx1], self.prev_gray[my0:my1, mx0:mx1])
+                motion = float(np.mean(diff))
+            faces.append(
+                FaceBox(
+                    cx=(x + bw * 0.5) / scale_down,
+                    cy=(y + bh * 0.45) / scale_down,
+                    w=bw / scale_down,
+                    h=bh / scale_down,
+                    mouth_energy=motion,
+                )
+            )
+        self.prev_gray = gray
+        # Deduplicate overlapping boxes, keep up to 2 largest distinct faces
+        faces.sort(key=lambda f: f.w * f.h, reverse=True)
+        unique: list[FaceBox] = []
+        for f in faces:
+            if all(abs(f.cx - u.cx) > 0.14 * w for u in unique):
+                unique.append(f)
+            if len(unique) >= 2:
+                break
+        return unique
+
+
+def _zoom_at_time(t: float, zoom_cues: list[ZoomCue]) -> float:
+    for cue in zoom_cues:
+        if cue.time <= t <= cue.time + cue.duration:
+            return float(cue.scale)
+    return 1.0
+
+
+def _crop_and_resize(
+    frame: np.ndarray,
+    cx: float,
+    cy_face: float,
+    out_w: int,
+    out_h: int,
+    zoom: float = 1.0,
+) -> np.ndarray:
+    src_h, src_w = frame.shape[:2]
+    target_ar = out_w / out_h
+
+    # Base crop preserving 100% height if source is landscape, else width
+    if src_w / src_h >= target_ar:
+        crop_h = src_h / zoom
+        crop_w = crop_h * target_ar
+    else:
+        crop_w = src_w / zoom
+        crop_h = crop_w / target_ar
+
+    cw = max(64, min(src_w, int(round(crop_w))))
+    ch = max(64, min(src_h, int(round(crop_h))))
+
+    x0 = int(round(cx - cw * 0.5))
+    x0 = max(0, min(src_w - cw, x0))
+
+    # Position face eye/head center at proportional headroom (cy = 0.42 of output frame)
+    y0 = int(round(cy_face - ch * HEADROOM_CY))
+    y0 = max(0, min(src_h - ch, y0))
+
+    roi = frame[y0 : y0 + ch, x0 : x0 + cw]
+    interp = cv2.INTER_AREA if cw > out_w else cv2.INTER_LANCZOS4
+    return cv2.resize(roi, (out_w, out_h), interpolation=interp)
+
+
+def smart_reframe_video(
+    input_video: Path,
+    output_video: Path,
+    framing_mode: FramingMode = "auto_asd",
+    zoom_cues: list[ZoomCue] | None = None,
+    scene_threshold: float = 27.0,
+) -> SmartCropResult:
+    """
+    Reframe 16:9 / arbitrary input video into 1080x1920 9:16 with:
+    - PySceneDetect instant snap-cuts
+    - Active Speaker Detection (1-second switch hysteresis)
+    - Automatic 2-speaker top/bottom split-screen (1080x960 per panel)
+    - Proportional headroom (cy=0.42) & punch-in zoom cues
+    """
+    info = probe_media(input_video)
+    fps = info.fps or 30.0
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    cues = zoom_cues or []
+
+    cap = cv2.VideoCapture(str(input_video))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or round(info.duration * fps))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or info.width or 1920)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or info.height or 1080)
+
+    cuts = detect_scene_cuts(input_video, threshold=scene_threshold)
+    cut_bounds = sorted({0, *[c for c in cuts if 0 < c < total_frames], total_frames})
+    audio_rms = _extract_audio_rms_per_frame(input_video, fps, max(1, total_frames))
+
+    # Pass 1: Sample faces per shot to build snap-cut & speaker tracking plan
+    stride = max(1, int(round(fps / 8.0)))  # ~8 Hz face sampling for fast CPU run
+    tracker = _FaceMouthTracker()
+
+    shot_plans: list[dict] = []
+    for s_idx in range(len(cut_bounds) - 1):
+        f_start, f_end = cut_bounds[s_idx], cut_bounds[s_idx + 1]
+        samples: list[tuple[int, list[FaceBox]]] = []
+        for f_idx in range(f_start, f_end, stride):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, frm = cap.read()
+            if not ok:
+                break
+            faces = tracker.detect(frm)
+            samples.append((f_idx, faces))
+
+        # Check if shot qualifies for 2-speaker split screen
+        dual_samples = [
+            faces
+            for _, faces in samples
+            if len(faces) == 2 and abs(faces[0].cx - faces[1].cx) > 0.25 * src_w
+        ]
+        is_split = (
+            framing_mode == "split_screen"
+            or (
+                framing_mode == "auto_asd"
+                and src_w > src_h
+                and len(samples) >= 3
+                and len(dual_samples) >= max(2, int(0.45 * len(samples)))
+            )
+        )
+
+        shot_plans.append(
+            {
+                "start": f_start,
+                "end": f_end,
+                "split": is_split,
+                "samples": samples,
+                "dual_samples": dual_samples,
+            }
+        )
+
+    # Build per-frame target coordinates
+    frame_targets: list[tuple[bool, tuple[float, float], tuple[float, float] | None]] = [
+        (False, (src_w * 0.5, src_h * HEADROOM_CY), None) for _ in range(max(1, total_frames))
+    ]
+
+    any_split = False
+    for plan in shot_plans:
+        f_start, f_end = plan["start"], plan["end"]
+        samples = plan["samples"]
+
+        if framing_mode == "center_crop" or not samples:
+            for f in range(f_start, f_end):
+                frame_targets[f] = (False, (src_w * 0.5, src_h * HEADROOM_CY), None)
+            continue
+
+        if plan["split"] and plan["dual_samples"]:
+            any_split = True
+            left_xs, left_ys, right_xs, right_ys = [], [], [], []
+            for pair in plan["dual_samples"]:
+                ordered = sorted(pair, key=lambda b: b.cx)
+                left_xs.append(ordered[0].cx)
+                left_ys.append(ordered[0].cy)
+                right_xs.append(ordered[1].cx)
+                right_ys.append(ordered[1].cy)
+            p_top = (float(np.median(left_xs)), float(np.median(left_ys)))
+            p_bot = (float(np.median(right_xs)), float(np.median(right_ys)))
+            for f in range(f_start, f_end):
+                frame_targets[f] = (True, p_top, p_bot)
+            continue
+
+        # Single-speaker active tracking with 1.0s switch hysteresis
+        active_cx = src_w * 0.5
+        active_cy = src_h * HEADROOM_CY
+        for _, faces in samples:
+            if faces:
+                active_cx = faces[0].cx
+                active_cy = faces[0].cy
+                break
+
+        candidate_cx: float | None = None
+        candidate_hold = 0.0
+        cur_sample_idx = 0
+
+        for f in range(f_start, f_end):
+            while cur_sample_idx + 1 < len(samples) and samples[cur_sample_idx + 1][0] <= f:
+                cur_sample_idx += 1
+                _, faces = samples[cur_sample_idx]
+                if not faces:
+                    continue
+                voice_on = audio_rms[min(f, len(audio_rms) - 1)] > 0.08
+                # Pick highest mouth activity when audio is active, else nearest to active
+                if voice_on:
+                    best = max(faces, key=lambda b: b.mouth_energy + 0.05 * b.w)
+                else:
+                    best = min(faces, key=lambda b: abs(b.cx - active_cx))
+
+                if abs(best.cx - active_cx) < 0.14 * src_w:
+                    # Same speaker slight head sway -> gentle EMA follow
+                    active_cx = 0.75 * active_cx + 0.25 * best.cx
+                    active_cy = 0.75 * active_cy + 0.25 * best.cy
+                    candidate_hold = 0.0
+                    candidate_cx = None
+                else:
+                    # Potential new speaker -> require >= 1.0s sustained speech lead
+                    dt = stride / fps
+                    if candidate_cx is not None and abs(best.cx - candidate_cx) < 0.16 * src_w:
+                        candidate_hold += dt
+                    else:
+                        candidate_cx = best.cx
+                        candidate_hold = dt
+                    if candidate_hold >= 1.0:
+                        active_cx = best.cx
+                        active_cy = best.cy
+                        candidate_hold = 0.0
+                        candidate_cx = None
+
+            frame_targets[f] = (False, (active_cx, active_cy), None)
+
+    # Pass 2: Stream 1080x1920 frames directly into FFmpeg H.264 encoder, preserving input audio
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{OUT_W}x{OUT_H}",
+        "-r",
+        f"{fps:.3f}",
+        "-i",
+        "pipe:0",
+        "-i",
+        str(input_video),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-shortest",
+        str(output_video),
+    ]
+    proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+
+    frame_idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            t = frame_idx / fps
+            zoom = _zoom_at_time(t, cues)
+            is_split, p1, p2 = frame_targets[min(frame_idx, len(frame_targets) - 1)]
+
+            if is_split and p2 is not None:
+                top_panel = _crop_and_resize(frame, p1[0], p1[1], OUT_W, 958, zoom=1.0)
+                bot_panel = _crop_and_resize(frame, p2[0], p2[1], OUT_W, 958, zoom=1.0)
+                divider = np.full((4, OUT_W, 3), 18, dtype=np.uint8)
+                out_frame = np.vstack([top_panel, divider, bot_panel])
+            else:
+                out_frame = _crop_and_resize(frame, p1[0], p1[1], OUT_W, OUT_H, zoom=zoom)
+
+            proc.stdin.write(out_frame.tobytes())
+            frame_idx += 1
+    finally:
+        cap.release()
+        proc.stdin.close()
+        _, err = proc.communicate(timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg smart_crop pipe failed: {err.decode(errors='ignore')[-400:]}")
+
+    return SmartCropResult(
+        output_video=output_video,
+        used_split_screen=any_split,
+        scene_cuts=len(cuts),
+    )

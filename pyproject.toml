@@ -1,0 +1,9 @@
+[project]
+name = "media-batch-studio"
+version = "1.0.0"
+description = "Serverless Drive-to-Social Auto-Clipper & Auto-Poster Pro"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

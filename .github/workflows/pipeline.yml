@@ -1,0 +1,115 @@
+name: Media Batch Studio Pipeline
+
+on:
+  repository_dispatch:
+    types: [drive_campaign]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "clip | thread | both | auto"
+        required: false
+        default: "auto"
+
+permissions:
+  contents: read
+
+jobs:
+  process-campaign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Mask Sensitive Dispatch Payload
+        shell: bash
+        env:
+          RAW_DRIVE_URL: ${{ github.event.client_payload.drive_url }}
+          RAW_BRIEF: ${{ github.event.client_payload.brief_text }}
+          RAW_CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          RAW_SIG: ${{ github.event.client_payload.sig }}
+        run: |
+          set +x
+          for val in "$RAW_DRIVE_URL" "$RAW_CHAT_ID" "$RAW_SIG"; do
+            if [ -n "$val" ]; then
+              echo "::add-mask::$val"
+            fi
+          done
+          if [ -n "$RAW_BRIEF" ]; then
+            while IFS= read -r line; do
+              if [ "${#line}" -ge 4 ]; then
+                echo "::add-mask::$line"
+              fi
+            done <<< "$RAW_BRIEF"
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Pip Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-py311-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-py311-
+
+      - name: Cache Faster-Whisper Model (small int8)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-whisper-small-int8-v1
+
+      - name: Install FFmpeg (with libass) & Python Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+          pip install --quiet --no-deps scenedetect
+
+      - name: Optional TikTok Uploader Setup
+        if: ${{ secrets.TIKTOK_COOKIES_B64 != '' }}
+        run: |
+          pip install --quiet tiktok-uploader
+          python -m playwright install chromium
+
+      - name: Pre-warm Faster-Whisper Cache
+        run: |
+          python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
+
+      - name: Run Serverless Auto-Clipper & Publisher
+        env:
+          JOB_WORKDIR: /tmp/job
+          WHISPER_MODEL: small
+          WHISPER_COMPUTE_TYPE: int8
+          ALLOWED_TELEGRAM_CHAT_ID: ${{ secrets.ALLOWED_TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DISPATCH_SHARED_SECRET: ${{ secrets.DISPATCH_SHARED_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          TIKTOK_COOKIES_B64: ${{ secrets.TIKTOK_COOKIES_B64 }}
+          DRIVE_URL: ${{ github.event.client_payload.drive_url }}
+          BRIEF_TEXT: ${{ github.event.client_payload.brief_text }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          PIPELINE_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'auto' }}
+          DISPATCH_TS: ${{ github.event.client_payload.ts }}
+          DISPATCH_SIG: ${{ github.event.client_payload.sig }}
+        run: |
+          python -m src.main
+
+      - name: Zero-Artifact /tmp/job Cleanup
+        if: always()
+        run: |
+          rm -rf /tmp/job

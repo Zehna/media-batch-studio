@@ -1,0 +1,406 @@
+"""Main Pipeline Orchestrator for Media Batch Studio."""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from src.director import direct_video_cues, transcribe_words
+from src.drive_loader import load_drive_assets
+from src.editor.broll_fetcher import fetch_and_prepare_broll
+from src.editor.ffprobe_utils import probe_media, run_ffmpeg
+from src.editor.kinetic_captions import generate_kinetic_ass
+from src.editor.master_render import master_render_clip
+from src.editor.silence_cut import cut_dead_air, remap_timestamp
+from src.editor.smart_crop import smart_reframe_video
+from src.models import BRollCue, SfxCue, ZoomCue
+from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
+from src.publishers.notifier import send_telegram_message, send_telegram_video_fallback
+from src.publishers.threads_pub import (
+    is_threads_configured,
+    publish_threads_chain,
+    publish_threads_video,
+)
+from src.publishers.tiktok_pub import is_tiktok_configured, publish_tiktok_video
+from src.rule_parser import parse_campaign_rules
+from src.security import (
+    REDACTOR,
+    cleanup_job_workdir,
+    get_job_workdir,
+    setup_safe_logging,
+    verify_allowed_chat_id,
+    verify_dispatch_hmac,
+)
+from src.thread_generator import generate_thread_posts
+from src.validator import validate_clip, validate_thread
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_logo(logos: list[Path], preferred_name: str | None) -> Path | None:
+    if not logos:
+        return None
+    if preferred_name:
+        for logo in logos:
+            if logo.name.lower() == preferred_name.lower():
+                return logo
+    return logos[0]
+
+
+def _remap_cues(cue_sheet, kept_intervals: list[tuple[float, float]]):
+    """Translate original timeline cues into silence-cut relative clip timeline."""
+    start = cue_sheet.start_sec
+    new_zooms: list[ZoomCue] = []
+    for z in cue_sheet.zoom_cues:
+        mapped = remap_timestamp(max(0.0, z.time - start), kept_intervals)
+        if mapped is not None:
+            new_zooms.append(z.model_copy(update={"time": mapped}))
+
+    new_brolls: list[BRollCue] = []
+    for b in cue_sheet.broll_cues:
+        mapped = remap_timestamp(max(0.0, b.time - start), kept_intervals)
+        if mapped is not None:
+            new_brolls.append(b.model_copy(update={"time": mapped}))
+
+    new_sfx: list[SfxCue] = []
+    for s in cue_sheet.sfx_cues:
+        mapped = remap_timestamp(max(0.0, s.time - start), kept_intervals)
+        if mapped is not None:
+            new_sfx.append(s.model_copy(update={"time": mapped}))
+
+    return new_zooms, new_brolls, new_sfx
+
+
+def run_pipeline(
+    drive_url: str,
+    brief_text: str,
+    chat_id: str,
+    mode: str = "auto",
+    ts: str | None = None,
+    sig: str | None = None,
+    dry_run: bool = False,
+    output_dir: Path | None = None,
+    keep_workdir: bool = False,
+    skip_security: bool = False,
+) -> dict:
+    logger = setup_safe_logging()
+    REDACTOR.register(drive_url)
+    REDACTOR.register(brief_text)
+    REDACTOR.register(chat_id)
+
+    # 1. Double validation of ALLOWED_TELEGRAM_CHAT_ID + optional HMAC
+    if not skip_security:
+        allowed_raw = os.getenv("ALLOWED_TELEGRAM_CHAT_ID", "")
+        if not verify_allowed_chat_id(chat_id, allowed_raw):
+            logger.error("Unauthorized Telegram chat_id rejected")
+            raise PermissionError("Unauthorized chat_id")
+
+        shared_secret = os.getenv("DISPATCH_SHARED_SECRET", "").strip()
+        if not verify_dispatch_hmac(chat_id, ts, drive_url, sig, shared_secret):
+            logger.error("Invalid dispatch HMAC signature rejected")
+            raise PermissionError("Invalid dispatch signature")
+
+    workdir = get_job_workdir()
+    assets_dir = _project_root() / "assets"
+    available_luts = [p.name for p in sorted((assets_dir / "luts").glob("*.cube"))]
+
+    results: dict = {"dry_run": dry_run, "published": {}, "errors": []}
+
+    try:
+        # 2. Ingest Drive assets
+        assets = load_drive_assets(drive_url, workdir)
+
+        # 3. Layer 1: Campaign Rule Extractor
+        rules = parse_campaign_rules(
+            brief_docs=assets.brief_docs,
+            telegram_brief=brief_text,
+            logo_files=assets.logos,
+            requested_mode=mode,
+            available_luts=available_luts,
+        )
+        logger.info(
+            "CampaignRules parsed: mode=%s platforms=%s dur=%.0f-%.0fs",
+            rules.mode,
+            ",".join(rules.platform_targets),
+            rules.min_duration_sec,
+            rules.max_duration_sec,
+        )
+        results["rules"] = rules.model_dump()
+
+        # Transcribe main video if available
+        words = []
+        main_video: Path | None = assets.videos[0] if assets.videos else None
+        if main_video:
+            info = probe_media(main_video)
+            if info.has_audio:
+                words = transcribe_words(main_video)
+        elif rules.mode in {"clip", "both"}:
+            raise FileNotFoundError("No source video found in Drive link for clip mode")
+
+        # 4. Clip Mode
+        if rules.mode in {"clip", "both"} and main_video is not None:
+            info = probe_media(main_video)
+            cue_sheet = direct_video_cues(words, max(1.0, info.duration), rules)
+            logger.info(
+                "DirectorCueSheet ready: window=%.2f-%.2fs lut=%s mode=%s",
+                cue_sheet.start_sec,
+                cue_sheet.end_sec,
+                cue_sheet.color_lut,
+                cue_sheet.framing_mode,
+            )
+
+            stage_dir = workdir / "stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            raw_segment = stage_dir / "01_segment.mp4"
+            cut_segment = stage_dir / "02_silence_cut.mp4"
+            reframed_segment = stage_dir / "03_reframed.mp4"
+            ass_path = stage_dir / "04_captions.ass"
+            final_mp4 = stage_dir / f"{cue_sheet.clip_id}_final.mp4"
+
+            # Trim raw segment first (word-snapped)
+            seg_dur = max(1.5, cue_sheet.end_sec - cue_sheet.start_sec)
+            run_ffmpeg(
+                [
+                    "-ss",
+                    f"{cue_sheet.start_sec:.3f}",
+                    "-i",
+                    str(main_video),
+                    "-t",
+                    f"{seg_dur:.3f}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "16",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    str(raw_segment),
+                ]
+            )
+
+            # Remove dead air & remap cues onto cut timeline
+            cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
+            remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(
+                cue_sheet, cut_res.kept_intervals
+            )
+
+            # Re-transcribe final cut dialogue for millisecond-accurate kinetic captions
+            cut_info = probe_media(cut_segment)
+            cut_words = transcribe_words(cut_segment) if cut_info.has_audio else []
+
+            # Smart 9:16 active speaker framing + snap-cuts + punch-in zoom
+            crop_res = smart_reframe_video(
+                cut_segment,
+                reframed_segment,
+                framing_mode=cue_sheet.framing_mode,
+                zoom_cues=remapped_zooms,
+                scene_threshold=27.0,
+            )
+
+            # Fetch portrait B-Roll
+            brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=cut_info.fps or 30.0)
+
+            # Kinetic ASS Captions inside Universal Safe Zone
+            generate_kinetic_ass(
+                cut_words,
+                ass_path,
+                keywords_highlight=cue_sheet.caption_keywords_highlight,
+                accent_hex=rules.accent_color_hex,
+                split_screen=crop_res.used_split_screen,
+            )
+
+            logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
+            bgm_path = assets.bgm_files[0] if assets.bgm_files else None
+
+            master_render_clip(
+                reframed_video=reframed_segment,
+                ass_path=ass_path,
+                cue_sheet=cue_sheet,
+                assets_dir=assets_dir,
+                workdir=stage_dir,
+                output_mp4=final_mp4,
+                brolls=brolls,
+                logo_path=logo_path,
+                bgm_path=bgm_path,
+                accent_hex=rules.accent_color_hex,
+                sfx_cues=remapped_sfx,
+            )
+
+            report = validate_clip(
+                final_mp4,
+                cue_sheet.caption_draft,
+                rules,
+                cue_sheet=cue_sheet,
+                check_loudness=True,
+            )
+            results["clip_report"] = report.model_dump()
+
+            if output_dir is not None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                dest = output_dir / final_mp4.name
+                shutil.copy2(final_mp4, dest)
+                results["output_mp4"] = str(dest)
+
+            if not report.passed:
+                logger.warning("Pre-Flight clip validation flagged errors: %s", "; ".join(report.errors))
+                results["errors"].extend(report.errors)
+                if not dry_run and chat_id:
+                    send_telegram_video_fallback(
+                        chat_id,
+                        final_mp4,
+                        f"⚠️ Pre-Flight Validator menahan auto-post:\n- "
+                        + "\n- ".join(report.errors)
+                        + f"\n\nDraft caption:\n{cue_sheet.caption_draft}",
+                    )
+            elif not dry_run:
+                links: list[str] = []
+                if "ig_reels" in rules.platform_targets and is_ig_configured():
+                    try:
+                        ig_url = publish_ig_reel(final_mp4, cue_sheet.caption_draft)
+                        results["published"]["ig_reels"] = ig_url
+                        links.append(f"IG Reels: {ig_url}")
+                    except Exception as exc:
+                        results["errors"].append(f"IG Reels failed ({type(exc).__name__})")
+                        send_telegram_video_fallback(
+                            chat_id, final_mp4, f"IG Reels fallback:\n\n{cue_sheet.caption_draft}"
+                        )
+
+                if "threads" in rules.platform_targets and rules.mode == "clip" and is_threads_configured():
+                    try:
+                        th_url = publish_threads_video(final_mp4, cue_sheet.caption_draft)
+                        results["published"]["threads_video"] = th_url
+                        links.append(f"Threads Video: {th_url}")
+                    except Exception as exc:
+                        results["errors"].append(f"Threads video failed ({type(exc).__name__})")
+
+                tiktok_sent = False
+                if "tiktok" in rules.platform_targets:
+                    if is_tiktok_configured():
+                        tt_res = publish_tiktok_video(final_mp4, cue_sheet.caption_draft, workdir)
+                        if tt_res.published and tt_res.url:
+                            results["published"]["tiktok"] = tt_res.url
+                            links.append(f"TikTok: {tt_res.url}")
+                            tiktok_sent = True
+                        else:
+                            send_telegram_video_fallback(
+                                chat_id,
+                                final_mp4,
+                                f"TikTok Fallback ({tt_res.fallback_reason}):\n\n{cue_sheet.caption_draft}",
+                            )
+                            tiktok_sent = True
+                    else:
+                        send_telegram_video_fallback(
+                            chat_id,
+                            final_mp4,
+                            f"MP4 9:16 siap-post (TikTok cookies tidak diset):\n\n{cue_sheet.caption_draft}",
+                        )
+                        tiktok_sent = True
+
+                if not links and not tiktok_sent and chat_id:
+                    send_telegram_video_fallback(
+                        chat_id,
+                        final_mp4,
+                        f"Video 9:16 siap-post:\n\n{cue_sheet.caption_draft}",
+                    )
+                elif links and chat_id:
+                    send_telegram_message(
+                        chat_id,
+                        "✅ Clip selesai & dipublikasikan:\n" + "\n".join(links),
+                    )
+
+        # 5. Thread Mode
+        if rules.mode in {"thread", "both"}:
+            plan = generate_thread_posts(rules, words)
+            t_report = validate_thread(plan, rules)
+            results["thread_report"] = t_report.model_dump()
+            results["thread_posts"] = plan.posts
+
+            if t_report.passed and not dry_run:
+                if is_threads_configured():
+                    try:
+                        th_link = publish_threads_chain(plan.posts)
+                        results["published"]["threads_chain"] = th_link
+                        if chat_id:
+                            send_telegram_message(chat_id, f"✅ Thread dipublikasikan: {th_link}")
+                    except Exception as exc:
+                        results["errors"].append(f"Threads chain failed ({type(exc).__name__})")
+                        if chat_id:
+                            send_telegram_message(
+                                chat_id,
+                                "Draft Thread siap-post:\n\n" + "\n\n---\n\n".join(plan.posts),
+                            )
+                elif chat_id:
+                    send_telegram_message(
+                        chat_id,
+                        "Draft Thread siap-post (Threads API belum diset):\n\n"
+                        + "\n\n---\n\n".join(plan.posts),
+                    )
+            elif not t_report.passed and not dry_run and chat_id:
+                send_telegram_message(
+                    chat_id,
+                    "⚠️ Thread Validator error:\n- " + "\n- ".join(t_report.errors),
+                )
+
+        return results
+    finally:
+        if not keep_workdir:
+            cleanup_job_workdir(workdir)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Media Batch Studio Serverless Pipeline")
+    parser.add_argument("--drive-url", default=os.getenv("DRIVE_URL", ""))
+    parser.add_argument("--brief", default=os.getenv("BRIEF_TEXT", ""))
+    parser.add_argument("--chat-id", default=os.getenv("CHAT_ID", ""))
+    parser.add_argument("--mode", default=os.getenv("PIPELINE_MODE", "auto"))
+    parser.add_argument("--ts", default=os.getenv("DISPATCH_TS", ""))
+    parser.add_argument("--sig", default=os.getenv("DISPATCH_SIG", ""))
+    parser.add_argument("--dry-run", action="store_true", default=os.getenv("DRY_RUN", "").lower() == "true")
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--keep-workdir", action="store_true")
+    parser.add_argument("--skip-security", action="store_true")
+    args = parser.parse_args()
+
+    if not args.drive_url.strip():
+        print("Error: DRIVE_URL is required.", file=sys.stderr)
+        return 2
+
+    out_dir = Path(args.output_dir) if args.output_dir else None
+    try:
+        res = run_pipeline(
+            drive_url=args.drive_url.strip(),
+            brief_text=args.brief,
+            chat_id=args.chat_id.strip(),
+            mode=args.mode.strip() or "auto",
+            ts=args.ts.strip() or None,
+            sig=args.sig.strip() or None,
+            dry_run=args.dry_run,
+            output_dir=out_dir,
+            keep_workdir=args.keep_workdir,
+            skip_security=args.skip_security,
+        )
+        if args.dry_run:
+            # In dry-run local tests, report summary metrics cleanly (never echo tokens/URLs)
+            clip_rep = res.get("clip_report") or {}
+            print(f"DRY_RUN_COMPLETE passed={clip_rep.get('passed', True)} metrics={clip_rep.get('metrics', {})}")
+        return 0
+    except PermissionError:
+        return 1
+    except Exception as exc:
+        logging.getLogger("media_batch_studio").error(
+            "Pipeline failed cleanly (%s)", type(exc).__name__
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
