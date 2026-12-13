@@ -72,10 +72,13 @@ jobs:
           pip install --quiet --no-deps scenedetect
 
       - name: Optional TikTok Uploader Setup
-        if: ${{ secrets.TIKTOK_COOKIES_B64 != '' }}
+        env:
+          TIKTOK_COOKIES_B64: ${{ secrets.TIKTOK_COOKIES_B64 }}
         run: |
-          pip install --quiet tiktok-uploader
-          python -m playwright install chromium
+          if [ -n "$TIKTOK_COOKIES_B64" ]; then
+            pip install --quiet tiktok-uploader
+            python -m playwright install chromium
+          fi
 
       - name: Pre-warm Faster-Whisper Cache
         run: |
