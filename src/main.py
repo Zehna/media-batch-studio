@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import shutil
 import sys
@@ -356,7 +357,24 @@ def run_pipeline(
             cleanup_job_workdir(workdir)
 
 
+def _load_local_dotenv() -> None:
+    """Load local `.env` for manual runs without overriding already-set env vars."""
+    env_path = _project_root() / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip().strip('"').strip("'")
+        if key and key not in os.environ and val:
+            os.environ[key] = val
+
+
 def main() -> int:
+    _load_local_dotenv()
     parser = argparse.ArgumentParser(description="Media Batch Studio Serverless Pipeline")
     parser.add_argument("--drive-url", default=os.getenv("DRIVE_URL", ""))
     parser.add_argument("--brief", default=os.getenv("BRIEF_TEXT", ""))
