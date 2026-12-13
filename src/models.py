@@ -5,6 +5,8 @@ import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
+from src.style_presets import EditingArchetype, FontPairingName, PaletteName
+
 
 PlatformName = Literal["tiktok", "ig_reels", "threads"]
 PipelineMode = Literal["clip", "thread", "both", "auto"]
@@ -26,8 +28,8 @@ class CampaignRules(BaseModel):
     forbidden_words: list[str] = Field(default_factory=list)
     cta_instruction: str = "Cek link di bio atau komentar untuk info lengkap."
     brand_tone: str = "edukatif, lugas, dan autentik"
-    accent_color_hex: str = "#FFD400"
-    preferred_lut: str = "slay-04-film.cube"
+    accent_color_hex: str = ""
+    preferred_lut: str = "slay-05-portrait.cube"
     watermark_filename: str | None = None
     campaign_summary: str = ""
 
@@ -38,7 +40,9 @@ class CampaignRules(BaseModel):
             return []
         out: list[str] = []
         for tag in value:
-            parts = re.findall(r"[A-Za-z0-9_]+", str(tag).lstrip("#").split()[0] if str(tag).strip() else "")
+            parts = re.findall(
+                r"[A-Za-z0-9_]+", str(tag).lstrip("#").split()[0] if str(tag).strip() else ""
+            )
             if not parts:
                 continue
             clean = f"#{parts[0]}"
@@ -75,16 +79,16 @@ class WordToken(BaseModel):
 
 
 class ZoomCue(BaseModel):
-    """Punch-in jump-cut zoom cue at a key phrase."""
+    """Subtle editorial punch-in zoom cue anchored on speaker eye-line."""
 
     time: float = Field(ge=0.0)
-    scale: float = Field(default=1.12, ge=1.02, le=1.35)
+    scale: float = Field(default=1.07, ge=1.02, le=1.18)
     duration: float = Field(default=2.2, ge=0.4, le=8.0)
     reason: str = "punchline_emphasis"
 
 
 class BRollCue(BaseModel):
-    """Contextual portrait B-Roll overlay instruction."""
+    """Contextual portrait B-Roll overlay instruction (supports J-Cut/L-Cut timing)."""
 
     time: float = Field(ge=0.0)
     duration: float = Field(default=3.0, ge=1.2, le=8.0)
@@ -93,11 +97,11 @@ class BRollCue(BaseModel):
 
 
 class SfxCue(BaseModel):
-    """Sound effect placement cue."""
+    """Subtle micro-SFX placement cue (-16 to -18 dB)."""
 
     time: float = Field(ge=0.0)
     type: str = "whoosh_soft"
-    gain_db: float = Field(default=-14.0, ge=-30.0, le=-3.0)
+    gain_db: float = Field(default=-17.0, ge=-30.0, le=-6.0)
 
 
 class DirectorCueSheet(BaseModel):
@@ -106,8 +110,15 @@ class DirectorCueSheet(BaseModel):
     clip_id: str = "clip_01"
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(ge=0.1)
+    archetype: EditingArchetype = "clean_editorial_minimal"
+    palette_name: PaletteName = "skincare_navy"
+    font_pairing: FontPairingName = "editorial_luxury"
     hook_banner_text: str = "POIN PENTING YANG JARANG DIBAHAS"
-    color_lut: str = "slay-04-film.cube"
+    spec_badge_text: str | None = None
+    spec_badge_time: float = Field(default=3.6, ge=0.0)
+    lower_third_text: str | None = None
+    color_lut: str = "slay-05-portrait.cube"
+    grain_strength: int = Field(default=2, ge=0, le=8)
     framing_mode: FramingMode = "auto_asd"
     zoom_cues: list[ZoomCue] = Field(default_factory=list)
     broll_cues: list[BRollCue] = Field(default_factory=list)

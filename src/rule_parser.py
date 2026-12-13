@@ -111,7 +111,7 @@ def _heuristic_parse_rules(
         preferred_lut = "slay-03-neon.cube"
 
     accent_match = re.search(r"#[0-9A-Fa-f]{6}\b", corpus)
-    accent = accent_match.group(0).upper() if accent_match else "#FFD400"
+    accent = accent_match.group(0).upper() if accent_match else ""
 
     watermark = logo_files[0].name if logo_files else None
 

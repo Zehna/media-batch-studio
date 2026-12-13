@@ -1,15 +1,18 @@
-"""Master Renderer: Hook Banner, Progress Bar, Watermark, LUT, B-Roll, Captions & -14 LUFS Mastering."""
+"""Master Renderer: Frosted Hook Pill, Spec Badge, Lower-Third, PiP/B-Roll, 60-30-10 Grade & -14 LUFS."""
 from __future__ import annotations
 
 import logging
 import math
 import os
 from pathlib import Path
+
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from src.editor.broll_fetcher import PreparedBRoll
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.models import DirectorCueSheet, SfxCue
+from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES, SAFE_ZONE_2026
 
 logger = logging.getLogger(__name__)
 
@@ -20,36 +23,17 @@ OUT_H = 1920
 def _hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
     clean = hex_color.strip().lstrip("#")
     if len(clean) != 6:
-        return (255, 212, 0, alpha)
+        return (56, 189, 248, alpha)
     return (int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16), alpha)
 
 
-def render_hook_banner_png(
-    text: str,
-    out_png: Path,
-    font_path: Path,
-    accent_hex: str = "#FFD400",
-    max_width: int = 840,
-) -> Path:
-    """Render editorial dark-glass Hook Banner PNG (0-3.2s) inside top Universal Safe Zone."""
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    font_size = 44
-    font = (
-        ImageFont.truetype(str(font_path), font_size)
-        if font_path.exists()
-        else ImageFont.load_default()
-    )
-
-    dummy = Image.new("RGBA", (max_width, 400), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(dummy)
-
-    words = text.strip().upper().split() or ["HIGHLIGHT"]
+def _balanced_wrap(text: str, font: ImageFont.ImageFont, max_text_w: int, draw: ImageDraw.ImageDraw) -> list[str]:
+    words = text.strip().split() or ["Highlight"]
     lines: list[str] = []
     cur = ""
     for w in words:
         trial = f"{cur} {w}".strip()
-        bbox = draw.textbbox((0, 0), trial, font=font)
-        if bbox[2] - bbox[0] <= max_width - 72 or not cur:
+        if draw.textbbox((0, 0), trial, font=font)[2] <= max_text_w or not cur:
             cur = trial
         else:
             lines.append(cur)
@@ -60,11 +44,38 @@ def render_hook_banner_png(
         mid = (len(words) + 1) // 2
         l1, l2 = " ".join(words[:mid]), " ".join(words[mid:])
         if (
-            draw.textbbox((0, 0), l1, font=font)[2] <= max_width - 72
-            and draw.textbbox((0, 0), l2, font=font)[2] <= max_width - 72
+            draw.textbbox((0, 0), l1, font=font)[2] <= max_text_w
+            and draw.textbbox((0, 0), l2, font=font)[2] <= max_text_w
         ):
             lines = [l1, l2]
-    lines = lines[:3]
+    return lines[:2]
+
+
+def render_hook_banner_png(
+    text: str,
+    out_png: Path,
+    font_path: Path,
+    dominant_hex: str = "#0F172A",
+    text_hex: str = "#FFFFFF",
+    max_width: int = 820,
+) -> Path:
+    """
+    Render Frosted Hook Pill PNG (0-3s):
+    - border-radius: 14px, dark frosted #0F172A @ 85% opacity, crisp 1px rgba(255,255,255,0.18) border
+    - 58px Bold display typography, line-height 1.15, WCAG > 12:1 contrast
+    """
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    font_size = 56
+    font = (
+        ImageFont.truetype(str(font_path), font_size)
+        if font_path.exists()
+        else ImageFont.load_default()
+    )
+    dummy = Image.new("RGBA", (max_width, 400), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+
+    pad_x, pad_y = 36, 20
+    lines = _balanced_wrap(text.strip(), font, max_width - pad_x * 2, draw)
 
     line_heights: list[int] = []
     max_line_w = 0
@@ -73,36 +84,120 @@ def render_hook_banner_png(
         max_line_w = max(max_line_w, bb[2] - bb[0])
         line_heights.append(bb[3] - bb[1])
 
-    pad_x, pad_y, gap = 36, 22, 10
+    gap = max(8, int(font_size * 0.15))
     card_w = min(max_width, max_line_w + pad_x * 2)
     card_h = sum(line_heights) + gap * max(0, len(lines) - 1) + pad_y * 2
 
     img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    accent_rgba = _hex_to_rgba(accent_hex, 240)
+    bg_rgba = _hex_to_rgba(dominant_hex, 217)  # 85% opacity
     d.rounded_rectangle(
         [0, 0, card_w - 1, card_h - 1],
-        radius=20,
-        fill=(14, 16, 22, 212),
-        outline=accent_rgba,
-        width=3,
+        radius=14,
+        fill=bg_rgba,
+        outline=(255, 255, 255, 46),  # rgba(255,255,255,0.18)
+        width=2,
     )
 
+    text_rgba = _hex_to_rgba(text_hex, 255)
     y_cur = pad_y
     for idx, ln in enumerate(lines):
         bb = d.textbbox((0, 0), ln, font=font)
         tw = bb[2] - bb[0]
         tx = (card_w - tw) // 2
-        color = accent_rgba if idx == 0 else (255, 255, 255, 255)
-        d.text((tx, y_cur - bb[1]), ln, font=font, fill=color)
+        d.text((tx, y_cur - bb[1]), ln, font=font, fill=text_rgba)
         y_cur += line_heights[idx] + gap
 
     img.save(out_png, "PNG")
     return out_png
 
 
-def prepare_watermark_png(logo_src: Path, out_png: Path, max_w: int = 140, max_h: int = 72) -> Path:
-    """Scale Drive PNG logo cleanly with 85% opacity for top-right Safe Zone placement."""
+def render_spec_badge_png(
+    text: str,
+    out_png: Path,
+    font_path: Path,
+    dominant_hex: str = "#0F172A",
+    accent_hex: str = "#38BDF8",
+) -> Path:
+    """Render clean 28-30px Product Spec Badge with thin accent dot + tracked micro-label."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    font = (
+        ImageFont.truetype(str(font_path), 28)
+        if font_path.exists()
+        else ImageFont.load_default()
+    )
+    label = " ".join(text.strip().upper().split()[:5])
+    dummy = Image.new("RGBA", (800, 120), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+    bb = draw.textbbox((0, 0), label, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+
+    pad_x, pad_y, dot_r = 24, 14, 7
+    card_w = min(780, tw + pad_x * 2 + dot_r * 2 + 16)
+    card_h = th + pad_y * 2
+
+    img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle(
+        [0, 0, card_w - 1, card_h - 1],
+        radius=12,
+        fill=_hex_to_rgba(dominant_hex, 215),
+        outline=(255, 255, 255, 48),
+        width=1,
+    )
+    dot_cx, dot_cy = pad_x + dot_r, card_h // 2
+    d.ellipse(
+        [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
+        fill=_hex_to_rgba(accent_hex, 255),
+    )
+    d.text((dot_cx + dot_r + 14, pad_y - bb[1]), label, font=font, fill=(255, 255, 255, 255))
+    img.save(out_png, "PNG")
+    return out_png
+
+
+def render_lower_third_png(
+    text: str,
+    out_png: Path,
+    font_path: Path,
+    accent_hex: str = "#D97706",
+    dominant_hex: str = "#1C1917",
+) -> Path:
+    """Render Documentary Calm subtle lower-third with 4px vertical accent bar."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    font = (
+        ImageFont.truetype(str(font_path), 30)
+        if font_path.exists()
+        else ImageFont.load_default()
+    )
+    label = text.strip()[:42]
+    dummy = Image.new("RGBA", (800, 120), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+    bb = draw.textbbox((0, 0), label, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+
+    card_w = min(760, tw + 44)
+    card_h = th + 24
+    img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=8, fill=_hex_to_rgba(dominant_hex, 200))
+    d.rectangle([0, 0, 4, card_h - 1], fill=_hex_to_rgba(accent_hex, 255))
+    d.text((18, 12 - bb[1]), label, font=font, fill=(255, 255, 255, 255))
+    img.save(out_png, "PNG")
+    return out_png
+
+
+def render_rounded_mask_png(w: int, h: int, radius: int, out_png: Path) -> Path:
+    """Generate crisp rounded-rectangle grayscale alpha mask for PiP Proof overlay."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    mask.save(out_png, "PNG")
+    return out_png
+
+
+def prepare_watermark_png(logo_src: Path, out_png: Path, max_w: int = 128, max_h: int = 64) -> Path:
+    """Scale Drive PNG logo cleanly with 85% opacity inside safe corner."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(logo_src).convert("RGBA") as im:
         im.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
@@ -123,11 +218,59 @@ def _resolve_lut_path(lut_name: str, assets_dir: Path) -> Path | None:
     candidate = luts_dir / lut_name
     if candidate.exists():
         return candidate
-    fallback = luts_dir / "slay-04-film.cube"
+    fallback = luts_dir / "slay-05-portrait.cube"
     if fallback.exists():
         return fallback
     any_cube = sorted(luts_dir.glob("*.cube"))
     return any_cube[0] if any_cube else None
+
+
+def _write_soft_cube_lut(lut_src: Path, opacity: float, out_cube: Path) -> Path:
+    """
+    Pre-blend a 3D .cube LUT with identity at `opacity` (e.g. 0.30) in ~25ms
+    so FFmpeg runs a single fast lut3d pass without split+blend per-pixel overhead.
+    """
+    op = max(0.0, min(1.0, float(opacity)))
+    if op >= 0.99:
+        return lut_src
+    header_lines: list[str] = []
+    rows: list[list[float]] = []
+    size = 33
+    for raw in lut_src.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.upper().startswith("LUT_3D_SIZE"):
+            size = int(line.split()[-1])
+            header_lines.append(line)
+            continue
+        if line[0].isalpha():
+            header_lines.append(line)
+            continue
+        parts = line.split()
+        if len(parts) == 3:
+            try:
+                rows.append([float(parts[0]), float(parts[1]), float(parts[2])])
+            except ValueError:
+                pass
+    expected = size ** 3
+    if len(rows) != expected:
+        return lut_src
+
+    lut_arr = np.asarray(rows, dtype=np.float32)
+    grid_1d = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    # .cube iterates R fastest, then G, then B
+    b_g, g_g, r_g = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing="ij")
+    ident = np.stack([r_g.ravel(), g_g.ravel(), b_g.ravel()], axis=1)
+    blended = np.clip((1.0 - op) * ident + op * lut_arr, 0.0, 1.0)
+
+    out_cube.parent.mkdir(parents=True, exist_ok=True)
+    with out_cube.open("w", encoding="utf-8") as fh:
+        for hl in header_lines:
+            fh.write(hl + "\n")
+        for r, g, b in blended:
+            fh.write(f"{r:.6f} {g:.6f} {b:.6f}\n")
+    return out_cube
 
 
 def _resolve_sfx_path(sfx_type: str, assets_dir: Path) -> Path | None:
@@ -148,7 +291,7 @@ def _resolve_sfx_path(sfx_type: str, assets_dir: Path) -> Path | None:
 
 def master_render_clip(
     reframed_video: Path,
-    ass_path: Path,
+    ass_path: Path | None,
     cue_sheet: DirectorCueSheet,
     assets_dir: Path,
     workdir: Path,
@@ -156,48 +299,89 @@ def master_render_clip(
     brolls: list[PreparedBRoll] | None = None,
     logo_path: Path | None = None,
     bgm_path: Path | None = None,
-    accent_hex: str = "#FFD400",
+    accent_hex: str = "",
     sfx_cues: list[SfxCue] | None = None,
 ) -> Path:
     """
-    Composite final 1080x1920 vertical clip with:
-    - LUT + Unsharp + Vignette
-    - B-Roll alpha-fade overlays (speaker audio uninterrupted)
-    - Hook Banner PNG (0.0-3.2s at Y=275 inside safe zone)
-    - 4px Top Progress Bar (Y=252, X=44..940)
-    - Drive PNG watermark (X=780, Y=440 safe corner)
-    - Burned ASS Kinetic Captions
-    - -14 LUFS Broadcast Audio Chain (afftdn + de-ess + loudnorm + sidechain BGM + SFX + limiter)
+    Composite final 1080x1920 @ 30fps CFR clip following Creative Direction Bible:
+    - 60-30-10 color palette, soft 30% LUT + eq/colorbalance + organic 2-3% grain + 6% vignette
+    - Frosted Hook Pill (0-3s, masked slide-up 180ms) in Universal 2026 Safe Zone
+    - Optional Product Spec Badge / Subtle Lower-Third (max 1-2 active UI elements)
+    - Minimal 5px top-edge Progress Bar (y=0)
+    - PiP Proof (4:5 rounded 20px) or Fullscreen B-Roll cutaway
+    - Clean Editorial ASS captions (skipped if raw source already had hardcoded captions)
+    - -14 LUFS broadcast audio chain with -8 to -10 dB BGM ducking & subtle micro-SFX
     """
     info = probe_media(reframed_video)
     dur = max(1.0, info.duration)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
 
+    palette = PALETTES[cue_sheet.palette_name]
+    pairing = FONT_PAIRINGS[cue_sheet.font_pairing]
+    archetype = ARCHETYPES[cue_sheet.archetype]
+
+    active_accent = accent_hex.strip() or palette.accent_10
     fonts_dir = assets_dir / "fonts"
-    hook_font = fonts_dir / "Poppins-Bold.ttf"
+    hook_font = fonts_dir / pairing.hook_ttf
+    body_font = fonts_dir / pairing.body_ttf
     if not hook_font.exists():
         hook_font = fonts_dir / "Montserrat-ExtraBold.ttf"
+    if not body_font.exists():
+        body_font = fonts_dir / "Poppins-Bold.ttf"
 
     hook_png = render_hook_banner_png(
         cue_sheet.hook_banner_text,
         workdir / "hook_banner.png",
         hook_font,
-        accent_hex=accent_hex,
+        dominant_hex=palette.dominant_60,
+        text_hex="#FFFFFF",
     )
+
+    spec_png: Path | None = None
+    if cue_sheet.spec_badge_text and dur >= 4.2:
+        spec_png = render_spec_badge_png(
+            cue_sheet.spec_badge_text,
+            workdir / "spec_badge.png",
+            body_font,
+            dominant_hex=palette.dominant_60,
+            accent_hex=active_accent,
+        )
+
+    lower_png: Path | None = None
+    if cue_sheet.lower_third_text and not spec_png and dur >= 4.2:
+        lower_png = render_lower_third_png(
+            cue_sheet.lower_third_text,
+            workdir / "lower_third.png",
+            body_font,
+            accent_hex=active_accent,
+            dominant_hex=palette.dominant_60,
+        )
 
     watermark_png: Path | None = None
     if logo_path and logo_path.exists():
         watermark_png = prepare_watermark_png(logo_path, workdir / "watermark.png")
 
-    lut_file = _resolve_lut_path(cue_sheet.color_lut, assets_dir)
+    lut_file = _resolve_lut_path(cue_sheet.color_lut or palette.lut_file, assets_dir)
 
     # Input index tracking
     cmd: list[str] = ["-i", str(reframed_video)]
     idx = 1
 
     hook_idx = idx
-    cmd.extend(["-loop", "1", "-t", "3.4", "-i", str(hook_png)])
+    cmd.extend(["-loop", "1", "-t", "3.2", "-i", str(hook_png)])
     idx += 1
+
+    spec_idx: int | None = None
+    if spec_png is not None:
+        spec_idx = idx
+        cmd.extend(["-loop", "1", "-t", "2.2", "-i", str(spec_png)])
+        idx += 1
+
+    lower_idx: int | None = None
+    if lower_png is not None:
+        lower_idx = idx
+        cmd.extend(["-loop", "1", "-t", "2.8", "-i", str(lower_png)])
+        idx += 1
 
     wm_idx: int | None = None
     if watermark_png is not None:
@@ -205,19 +389,29 @@ def master_render_clip(
         cmd.extend(["-i", str(watermark_png)])
         idx += 1
 
+    use_pip = archetype.broll_mode == "pip"
+    pip_w, pip_h = 340, 425  # 4:5 portrait PiP window inside safe corner
+    pip_mask_idx: int | None = None
     broll_inputs: list[tuple[int, PreparedBRoll]] = []
-    for br in brolls or []:
-        if br.clip_path.exists() and br.cue.time < dur - 0.5:
-            broll_inputs.append((idx, br))
-            cmd.extend(["-i", str(br.clip_path)])
-            idx += 1
+    valid_brolls = [br for br in (brolls or []) if br.clip_path.exists() and br.cue.time < dur - 0.6]
+    if valid_brolls and use_pip:
+        pip_mask_png = render_rounded_mask_png(pip_w, pip_h, 20, workdir / "pip_mask.png")
+        pip_mask_idx = idx
+        cmd.extend(["-i", str(pip_mask_png)])
+        idx += 1
 
-    # Progress bar solid color strip (896x4 inside safe zone X=44..940)
-    bar_hex = accent_hex.strip().lstrip("#")
+    for br in valid_brolls:
+        broll_inputs.append((idx, br))
+        cmd.extend(["-i", str(br.clip_path)])
+        idx += 1
+
+    # Minimal 5px top-edge Progress Bar (y=0, full width 1080px, solid accent, zero glow)
+    bar_hex = active_accent.strip().lstrip("#")
     if len(bar_hex) != 6:
-        bar_hex = "FFD400"
+        bar_hex = "38BDF8"
     bar_idx = idx
-    cmd.extend(["-f", "lavfi", "-i", f"color=c=0x{bar_hex}:s=896x4:r={info.fps or 30:.2f}:d={dur:.3f}"])
+    bar_h = int(SAFE_ZONE_2026["progress_bar_h"])
+    cmd.extend(["-f", "lavfi", "-i", f"color=c=0x{bar_hex}:s={OUT_W}x{bar_h}:r=30:d={dur:.3f}"])
     idx += 1
 
     # BGM track (from Drive or bundled CC0 ambient loop)
@@ -228,7 +422,7 @@ def master_render_clip(
         cmd.extend(["-stream_loop", "-1", "-i", str(chosen_bgm)])
         idx += 1
 
-    # SFX inputs
+    # Subtle micro-SFX inputs
     sfx_inputs: list[tuple[int, SfxCue]] = []
     for cue in (sfx_cues if sfx_cues is not None else cue_sheet.sfx_cues):
         sfx_file = _resolve_sfx_path(cue.type, assets_dir)
@@ -237,71 +431,138 @@ def master_render_clip(
             cmd.extend(["-i", str(sfx_file)])
             idx += 1
 
-    # --- VIDEO FILTERGRAPH ---
+    # --- VIDEO FILTERGRAPH (30 fps CFR + 60-30-10 Grade + Soft Pre-Blended LUT + Grain + Clean UI) ---
     v_filters: list[str] = []
-    base_chain = ["[0:v]format=yuv420p"]
+    grade_steps = ["[0:v]fps=30,format=yuv420p", "eq=contrast=1.04:saturation=1.06:gamma=1.01"]
+    if palette.colorbalance:
+        grade_steps.append(f"colorbalance={palette.colorbalance}")
     if lut_file:
-        base_chain.append(f"lut3d=file='{_escape_ffmpeg_filter_path(lut_file)}'")
-    base_chain.append("unsharp=5:5:0.45:5:5:0.0")
-    base_chain.append("vignette=PI/6")
-    v_filters.append(",".join(base_chain) + "[v_base];")
+        soft_lut = _write_soft_cube_lut(lut_file, palette.lut_opacity, workdir / "soft_lut.cube")
+        grade_steps.append(f"lut3d=file='{_escape_ffmpeg_filter_path(soft_lut)}'")
+
+    # Organic polish: luma-only subtle grain (2-3%) + gentle vignette (5-8%) + mild sharpness
+    grain = max(0, min(6, int(cue_sheet.grain_strength)))
+    grade_steps.append("unsharp=5:5:0.35:5:5:0.0")
+    if grain > 0:
+        grade_steps.append(f"noise=c0s={grain}:c0f=t")
+    grade_steps.append(f"vignette={archetype.vignette_rad}")
+    v_filters.append(",".join(grade_steps) + "[v_base];")
     cur_v = "[v_base]"
 
-    # B-Roll overlays (alpha fade in/out, keeping speaker audio continuous)
+    # B-Roll overlays (PiP rounded 4:5 window OR Fullscreen cutaway)
+    x_min = int(SAFE_ZONE_2026["x_min"])
+    x_max = int(SAFE_ZONE_2026["x_max"])
+    safe_w = x_max - x_min  # 835px
+
     for b_num, (b_idx, br) in enumerate(broll_inputs):
         t0 = max(0.0, float(br.cue.time))
         b_dur = min(float(br.cue.duration), dur - t0)
         if b_dur < 0.8:
             continue
-        fade_out_st = max(0.3, b_dur - 0.3)
+        fade_out_st = max(0.25, b_dur - 0.25)
         b_lbl = f"[br_{b_num}]"
-        v_filters.append(
-            f"[{b_idx}:v]format=yuva420p,"
-            f"fade=t=in:st=0:d=0.3:alpha=1,"
-            f"fade=t=out:st={fade_out_st:.3f}:d=0.3:alpha=1,"
-            f"setpts=PTS-STARTPTS+{t0:.3f}/TB{b_lbl};"
-        )
-        next_v = f"[v_br_{b_num}]"
-        v_filters.append(
-            f"{cur_v}{b_lbl}overlay=0:0:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
-        )
+        if use_pip and pip_mask_idx is not None:
+            v_filters.append(
+                f"[{b_idx}:v]scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
+                f"crop={pip_w}:{pip_h},fps=30,format=rgba[pip_raw_{b_num}];"
+                f"[{pip_mask_idx}:v]format=gray[pip_m_{b_num}];"
+                f"[pip_raw_{b_num}][pip_m_{b_num}]alphamerge,"
+                f"fade=t=in:st=0:d=0.22:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.3f}:d=0.22:alpha=1,"
+                f"setpts=PTS-STARTPTS+{t0:.3f}/TB{b_lbl};"
+            )
+            next_v = f"[v_br_{b_num}]"
+            # Place PiP cleanly at right safe edge (x_max - pip_w = 560, y = 415)
+            v_filters.append(
+                f"{cur_v}{b_lbl}overlay=x={x_max - pip_w}:y=415:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
+            )
+        else:
+            v_filters.append(
+                f"[{b_idx}:v]fps=30,format=yuva420p,"
+                f"fade=t=in:st=0:d=0.25:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.3f}:d=0.25:alpha=1,"
+                f"setpts=PTS-STARTPTS+{t0:.3f}/TB{b_lbl};"
+            )
+            next_v = f"[v_br_{b_num}]"
+            v_filters.append(
+                f"{cur_v}{b_lbl}overlay=0:0:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
+            )
         cur_v = next_v
 
-    # Hook Banner PNG (0.0s .. 3.2s at Y=275, centered horizontally inside safe zone X=44..940)
-    hook_dur = min(3.2, dur)
+    # Frosted Hook Pill (0.0s .. 3.0s) with 180ms masked slide-up inside Universal Safe Zone
+    hook_dur = min(3.0, dur)
+    hook_y = int(SAFE_ZONE_2026["hook_y"])
     v_filters.append(
         f"[{hook_idx}:v]format=rgba,"
         f"fade=t=in:st=0:d=0.18:alpha=1,"
-        f"fade=t=out:st={max(0.2, hook_dur - 0.25):.3f}:d=0.25:alpha=1[hook_card];"
+        f"fade=t=out:st={max(0.2, hook_dur - 0.22):.3f}:d=0.22:alpha=1[hook_card];"
     )
     v_filters.append(
-        f"{cur_v}[hook_card]overlay=x='44+(896-overlay_w)/2':y=275:enable='between(t,0,{hook_dur:.3f})':eof_action=pass[v_hook];"
+        f"{cur_v}[hook_card]overlay=x='{x_min}+({safe_w}-overlay_w)/2':"
+        f"y='{hook_y}+max(0,(1-min(t/0.18,1))*26)':"
+        f"enable='between(t,0,{hook_dur:.3f})':eof_action=pass[v_hook];"
     )
     cur_v = "[v_hook]"
 
-    # Drive PNG Logo Watermark (top-right Safe Zone corner)
+    # Optional Product Spec Badge (1.8s after Hook Pill disappears -> never >2 elements at once)
+    if spec_idx is not None:
+        st = max(3.2, min(dur - 1.9, float(cue_sheet.spec_badge_time)))
+        sp_dur = min(1.9, dur - st)
+        if sp_dur >= 1.0:
+            v_filters.append(
+                f"[{spec_idx}:v]format=rgba,"
+                f"fade=t=in:st=0:d=0.15:alpha=1,"
+                f"fade=t=out:st={max(0.2, sp_dur - 0.20):.3f}:d=0.20:alpha=1,"
+                f"setpts=PTS-STARTPTS+{st:.3f}/TB[spec_card];"
+            )
+            v_filters.append(
+                f"{cur_v}[spec_card]overlay=x={x_min}:y=415:enable='between(t,{st:.3f},{st + sp_dur:.3f})':eof_action=pass[v_spec];"
+            )
+            cur_v = "[v_spec]"
+
+    # Optional Documentary Subtle Lower-Third
+    if lower_idx is not None:
+        lt_st = min(3.3, max(0.5, dur * 0.25))
+        lt_dur = min(2.5, dur - lt_st)
+        if lt_dur >= 1.0:
+            v_filters.append(
+                f"[{lower_idx}:v]format=rgba,"
+                f"fade=t=in:st=0:d=0.18:alpha=1,"
+                f"fade=t=out:st={max(0.2, lt_dur - 0.20):.3f}:d=0.20:alpha=1,"
+                f"setpts=PTS-STARTPTS+{lt_st:.3f}/TB[lt_card];"
+            )
+            v_filters.append(
+                f"{cur_v}[lt_card]overlay=x={x_min}:y=950:enable='between(t,{lt_st:.3f},{lt_st + lt_dur:.3f})':eof_action=pass[v_lt];"
+            )
+            cur_v = "[v_lt]"
+
+    # Drive PNG Logo Watermark inside 2026 Safe Zone, strictly below Hook Pill & clear of PiP
     if wm_idx is not None:
+        wm_y = 865 if (use_pip and broll_inputs) else 415
         v_filters.append(
-            f"{cur_v}[{wm_idx}:v]overlay=x='940-overlay_w-16':y=440:eof_action=repeat[v_wm];"
+            f"{cur_v}[{wm_idx}:v]overlay=x='{x_max}-overlay_w-8':y={wm_y}:eof_action=repeat[v_wm];"
         )
         cur_v = "[v_wm]"
 
-    # 4px Top Safe-Zone Progress Bar (X=44..940, Y=252) with subtle translucent rail
+    # Minimal 5px Top-Edge Progress Bar (y=0, x=0..1080, zero glow)
     v_filters.append(
         f"[{bar_idx}:v]format=rgba,"
-        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(X,896*min(T/{dur:.3f},1)),255,48)'[pbar];"
+        f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(X,{OUT_W}*min(T/{dur:.3f},1)),255,36)'[pbar];"
     )
-    v_filters.append(f"{cur_v}[pbar]overlay=x=44:y=252:eof_action=pass[v_bar];")
+    v_filters.append(f"{cur_v}[pbar]overlay=x=0:y=0:eof_action=pass[v_bar];")
     cur_v = "[v_bar]"
 
-    # Burn ASS Kinetic Captions
-    ass_escaped = _escape_ffmpeg_filter_path(ass_path)
-    fonts_escaped = _escape_ffmpeg_filter_path(fonts_dir)
-    v_filters.append(
-        f"{cur_v}ass='{ass_escaped}':fontsdir='{fonts_escaped}',format=yuv420p[v_final];"
-    )
+    # Burn Clean Editorial ASS Captions (skipped automatically if raw footage already has captions)
+    if ass_path and ass_path.exists():
+        ass_escaped = _escape_ffmpeg_filter_path(ass_path)
+        fonts_escaped = _escape_ffmpeg_filter_path(fonts_dir)
+        v_filters.append(
+            f"{cur_v}ass='{ass_escaped}':fontsdir='{fonts_escaped}',format=yuv420p[v_final];"
+        )
+    else:
+        v_filters.append(f"{cur_v}format=yuv420p[v_final];")
 
-    # --- AUDIO FILTERGRAPH (-14 LUFS + Sidechain BGM Ducking + SFX) ---
+    # --- AUDIO FILTERGRAPH (-14 LUFS + -8 to -10 dB Sidechain BGM Ducking + Micro-SFX) ---
     a_filters: list[str] = []
     if info.has_audio:
         a_filters.append(
@@ -320,16 +581,16 @@ def master_render_clip(
         a_filters.append("[voice_norm]asplit=2[v_out][v_sc];")
         a_filters.append(
             f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.20[m_raw];"
+            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.18[m_raw];"
         )
         a_filters.append(
-            "[m_raw][v_sc]sidechaincompress=threshold=0.02:ratio=8:attack=180:release=800[m_duck];"
+            "[m_raw][v_sc]sidechaincompress=threshold=0.025:ratio=6:attack=180:release=800[m_duck];"
         )
         mix_streams.extend(["[v_out]", "[m_duck]"])
     elif bgm_idx is not None:
         a_filters.append(
             f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.35[m_solo];"
+            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.32[m_solo];"
         )
         mix_streams.extend(["[voice_norm]", "[m_solo]"])
     else:
@@ -369,6 +630,8 @@ def master_render_clip(
             "[v_final]",
             "-map",
             "[a_final]",
+            "-r",
+            "30",
             "-c:v",
             "libx264",
             "-preset",

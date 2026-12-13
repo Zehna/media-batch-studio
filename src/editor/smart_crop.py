@@ -11,12 +11,54 @@ import numpy as np
 
 from src.editor.ffprobe_utils import probe_media
 from src.models import FramingMode, ZoomCue
+from src.style_presets import SAFE_ZONE_2026
 
 logger = logging.getLogger(__name__)
 
 OUT_W = 1080
 OUT_H = 1920
-HEADROOM_CY = 0.42
+HEADROOM_CY = float(SAFE_ZONE_2026["eyeline_cy"])  # 0.35 Eye-Line Rule of Thirds (y ~ 580..680px)
+
+
+def detect_burned_captions(video_path: Path, sample_count: int = 8) -> bool:
+    """
+    Detect persistent hardcoded captions in the lower third so our engine never stacks
+    double subtitles on top of raw source text.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total < 10:
+        cap.release()
+        return False
+
+    hits = 0
+    checked = 0
+    step = max(1, total // (sample_count + 1))
+    for i in range(1, sample_count + 1):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, min(total - 1, i * step))
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        checked += 1
+        h, w = frame.shape[:2]
+        roi = frame[int(h * 0.62) : int(h * 0.88), int(w * 0.14) : int(w * 0.86)]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 110, 230)
+        # Bright crisp glyph pixels inside lower subtitle band
+        bright = (gray > 220).astype(np.uint8)
+        bright_edges = cv2.bitwise_and(edges, edges, mask=cv2.dilate(bright, np.ones((3, 3), np.uint8)))
+        contours, _ = cv2.findContours(bright_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        glyph_like = 0
+        rh, rw = roi.shape[:2]
+        for cnt in contours:
+            _, _, cw, ch = cv2.boundingRect(cnt)
+            if 4 <= cw <= int(rw * 0.12) and int(rh * 0.06) <= ch <= int(rh * 0.40):
+                glyph_like += 1
+        if glyph_like >= 12:
+            hits += 1
+
+    cap.release()
+    return checked >= 4 and (hits / checked) >= 0.70
 
 
 @dataclass

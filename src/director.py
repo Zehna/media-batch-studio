@@ -8,6 +8,7 @@ from pathlib import Path
 
 from src.models import BRollCue, CampaignRules, DirectorCueSheet, SfxCue, WordToken, ZoomCue
 from src.security import REDACTOR
+from src.style_presets import ARCHETYPES, PALETTES, select_archetype_from_context
 
 logger = logging.getLogger(__name__)
 
@@ -154,18 +155,22 @@ def _build_default_caption(summary_line: str, rules: CampaignRules) -> str:
     return text.strip()
 
 
+def _extract_spec_callout(corpus: str) -> str | None:
+    m = re.search(r"\b(SPF\s*\d+\s*PA\+{1,4}|NO\s+WHITE\s+CAST|\d+%\s*[A-Za-z]+|\d+\s*(?:MP|Hz|mAh|GB|Watt))\b", corpus, re.I)
+    return m.group(1).upper()[:26] if m else None
+
+
 def _heuristic_director(
     words: list[WordToken],
     total_duration: float,
     rules: CampaignRules,
 ) -> DirectorCueSheet:
-    """Deterministic 4-beat retention DirectorCueSheet fallback."""
+    """Deterministic 4-beat retention DirectorCueSheet fallback with archetype variety."""
     target_dur = min(total_duration, max(rules.min_duration_sec, min(42.0, rules.max_duration_sec)))
     start_sec = 0.0
     end_sec = min(total_duration, target_dur)
 
     if words and total_duration > target_dur + 2.0:
-        # Slide 3s steps to find highest speech density window
         best_score = -1.0
         step = 2.0
         t = 0.0
@@ -186,41 +191,49 @@ def _heuristic_director(
     sub_words = [w for w in words if start_sec <= w.start <= end_sec]
     keywords = _extract_top_keywords(sub_words) or ["penting", "fakta", "tips"]
 
+    corpus = f"{rules.campaign_summary} {' '.join(w.word for w in sub_words[:40])}"
+    arch_name, pal_name, font_name = select_archetype_from_context(corpus)
+    profile = ARCHETYPES[arch_name]
+    pal = PALETTES[pal_name]
+
     hook_words = [re.sub(r"[^\w\s]", "", w.word) for w in sub_words[:6] if w.word.strip()]
     hook_banner = " ".join(hook_words).upper() if hook_words else "YANG JARANG ORANG SADARI"
     hook_banner = hook_banner[:44]
 
     zoom_cues = [
         ZoomCue(
-            time=round(start_sec + dur * 0.35, 2),
-            scale=1.12,
+            time=round(start_sec + dur * 0.32, 2),
+            scale=profile.zoom_scale,
             duration=2.2,
             reason="setup_emphasis",
         ),
         ZoomCue(
-            time=round(start_sec + dur * 0.70, 2),
-            scale=1.14,
+            time=round(start_sec + dur * 0.68, 2),
+            scale=min(1.09, round(profile.zoom_scale + 0.01, 2)),
             duration=2.4,
             reason="punchline_emphasis",
         ),
     ]
     broll_cues = []
-    if dur >= 12.0:
+    if dur >= 7.0:
         broll_cues.append(
             BRollCue(
-                time=round(start_sec + dur * 0.45, 2),
-                duration=3.0,
-                query=" ".join(keywords[:2]) or "person working laptop moody",
-                transition="fade",
+                time=round(start_sec + dur * 0.42, 2),
+                duration=min(2.8, dur * 0.3),
+                query=" ".join(keywords[:2]) or "person skincare studio natural",
+                transition="slideleft" if arch_name == "product_spec_commercial" else "fade",
             )
         )
+    sfx_gain = profile.sfx_gain_db
     sfx_cues = [
-        SfxCue(time=round(start_sec, 2), type="whoosh_soft", gain_db=-14.0),
-        SfxCue(time=round(start_sec + 0.15, 2), type="pop_accent", gain_db=-12.0),
-        SfxCue(time=round(start_sec + dur * 0.68, 2), type="riser", gain_db=-15.0),
+        SfxCue(time=round(start_sec + 0.05, 2), type="pop", gain_db=sfx_gain),
+        SfxCue(time=round(start_sec + dur * 0.68, 2), type="riser", gain_db=sfx_gain - 1.0),
     ]
     if broll_cues:
-        sfx_cues.append(SfxCue(time=broll_cues[0].time, type="whoosh", gain_db=-13.0))
+        sfx_cues.append(SfxCue(time=broll_cues[0].time, type="whoosh_soft", gain_db=sfx_gain))
+
+    spec_badge = _extract_spec_callout(corpus) if profile.use_spec_badge else None
+    lower_third = (rules.required_mentions[0] if rules.required_mentions else "Editorial Note") if profile.use_lower_third else None
 
     summary_line = " ".join(w.word for w in sub_words[:18]) if sub_words else rules.campaign_summary
     caption_draft = _build_default_caption(summary_line or hook_banner, rules)
@@ -229,8 +242,15 @@ def _heuristic_director(
         clip_id="clip_01",
         start_sec=start_sec,
         end_sec=end_sec,
+        archetype=arch_name,
+        palette_name=pal_name,
+        font_pairing=font_name,
         hook_banner_text=hook_banner,
-        color_lut=rules.preferred_lut,
+        spec_badge_text=spec_badge,
+        spec_badge_time=round(start_sec + min(3.6, dur * 0.48), 2),
+        lower_third_text=lower_third,
+        color_lut=pal.lut_file if rules.preferred_lut == "slay-05-portrait.cube" else rules.preferred_lut,
+        grain_strength=profile.grain_strength,
         framing_mode="auto_asd",
         zoom_cues=zoom_cues,
         broll_cues=broll_cues,
@@ -244,8 +264,9 @@ def direct_video_cues(
     words: list[WordToken],
     total_duration: float,
     rules: CampaignRules,
+    scene_times: list[float] | None = None,
 ) -> DirectorCueSheet:
-    """Generate DirectorCueSheet JSON using Gemini 4-beat retention direction + boundary snapping."""
+    """Generate Creative Direction DirectorCueSheet JSON using Gemini + boundary snapping."""
     fallback = _heuristic_director(words, total_duration, rules)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     timeline = _build_transcript_timeline(words)
@@ -260,19 +281,30 @@ def direct_video_cues(
         client = genai.Client(
             api_key=api_key, http_options=types.HttpOptions(timeout=35000)
         )
+        scene_hint = ", ".join(f"{t:.2f}s" for t in (scene_times or [])[:15]) or "auto"
         prompt = (
-            "Anda adalah AI Video Director profesional untuk short-form 9:16 (TikTok/IG Reels).\n"
+            "ROLE: Creative Director & Senior Short-Form Video Editor (9:16 Editorial Engine).\n"
             "Pilih SATU segmen paling kuat berdurasi "
             f"{rules.min_duration_sec:.0f}-{rules.max_duration_sec:.0f} detik (total video: {total_duration:.1f}s) "
-            "dengan struktur retensi 4 babak: Hook (0-3s), Setup, Punchline/Value, Loop/CTA.\n"
+            "dengan struktur 4 babak: Hook (0-3s), Setup, Punchline/Value, Loop/CTA.\n"
             f"Ketentuan Campaign: {rules.model_dump_json()}\n"
-            "Aturan Cue Sheet:\n"
-            "- hook_banner_text maksimal 6 kata uppercase yang memancing rasa ingin tahu.\n"
-            f"- color_lut gunakan `{rules.preferred_lut}`.\n"
-            "- Beri 1-3 zoom_cues (scale 1.10-1.14) tepat pada punchline.\n"
-            "- Beri 1-2 broll_cues dengan query bahasa Inggris spesifik untuk Pexels portrait.\n"
-            "- Beri 3-5 sfx_cues (pilihan type: whoosh_soft, whoosh, pop_accent, pop, riser, impact_sub, tick, chime).\n"
-            "- caption_draft harus menyertakan seluruh required_hashtags dan required_mentions, bebas forbidden_words.\n\n"
+            f"Scene Cut PySceneDetect: [{scene_hint}]\n\n"
+            "ATURAN KREATIF WAJIB:\n"
+            "1. PILIH 1 archetype sesuai niche agar video variatif & tidak monoton:\n"
+            "   - clean_editorial_minimal | kinetic_ugc_hybrid | documentary_calm | product_spec_commercial | split_screen_proof\n"
+            "2. PALET 60-30-10 (`palette_name`): skincare_navy | warm_editorial | tech_obsidian | ugc_slate_yellow\n"
+            "3. FONT PAIRING (`font_pairing`): editorial_luxury | modern_tech_clean | bold_ugc_impact | swiss_documentary | warm_humanist\n"
+            "4. HOOK & CALLOUT:\n"
+            "   - hook_banner_text maksimal 6 kata yang tajam memancing rasa ingin tahu.\n"
+            "   - spec_badge_text opsional (2-4 kata fakta produk mis. 'SPF 50 PA++++', 'NO WHITE CAST', hanya bila relevan produk/promo).\n"
+            "   - lower_third_text opsional bila documentary_calm.\n"
+            "5. GRAMATIKA CUT & PACING (RASIO 80/20):\n"
+            "   - zoom_cues pakai scale halus 1.05-1.08 tiap 2.5-3.5 detik (bukan zoom ekstrem).\n"
+            "   - broll_cues 1-2 query bahasa Inggris portrait; pakai transition 'fade' atau maksimal 1 'slideleft'.\n"
+            "   - sfx_cues micro-SFX halus (gain_db -16 sampai -19, type: pop, whoosh_soft, tick, riser).\n"
+            "   - color_lut pilih salah satu: slay-01-amber.cube, slay-02-fade.cube, slay-03-neon.cube, slay-04-film.cube, slay-05-portrait.cube.\n"
+            "   - grain_strength: 2 atau 3.\n"
+            "   - caption_draft wajib menyertakan semua required_hashtags dan required_mentions, bebas forbidden_words.\n\n"
             f"TRANSKRIP BERTIMESTAMP:\n{timeline}"
         )
 
@@ -284,17 +316,16 @@ def direct_video_cues(
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_json_schema=DirectorCueSheet.model_json_schema(),
-                        temperature=0.2,
+                        temperature=0.25,
                     ),
                 )
                 if resp.text:
                     cue = DirectorCueSheet.model_validate_json(resp.text)
                     if not cue.color_lut.endswith(".cube"):
-                        cue.color_lut = rules.preferred_lut
+                        cue.color_lut = PALETTES[cue.palette_name].lut_file
                     s, e = snap_to_word_boundaries(
                         cue.start_sec, cue.end_sec, words, total_duration
                     )
-                    # Enforce duration limits gently if model drifted
                     if e - s > rules.max_duration_sec:
                         e = min(total_duration, s + rules.max_duration_sec)
                     if e - s < min(total_duration, rules.min_duration_sec):
@@ -306,7 +337,6 @@ def direct_video_cues(
                     if not cue.caption_draft:
                         cue.caption_draft = fallback.caption_draft
                     else:
-                        # Ensure required tags/mentions are appended if Gemini omitted one
                         missing = [
                             tok
                             for tok in (*rules.required_mentions, *rules.required_hashtags)

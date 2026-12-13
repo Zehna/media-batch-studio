@@ -1,0 +1,264 @@
+"""Creative Direction Style System: 5 Archetypes, 4 60-30-10 Palettes, 5 Font Pairings & 2026 Safe Zones."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+EditingArchetype = Literal[
+    "clean_editorial_minimal",
+    "kinetic_ugc_hybrid",
+    "documentary_calm",
+    "product_spec_commercial",
+    "split_screen_proof",
+]
+
+PaletteName = Literal[
+    "skincare_navy",
+    "warm_editorial",
+    "tech_obsidian",
+    "ugc_slate_yellow",
+]
+
+FontPairingName = Literal[
+    "editorial_luxury",
+    "modern_tech_clean",
+    "bold_ugc_impact",
+    "swiss_documentary",
+    "warm_humanist",
+]
+
+# Universal 2026 Cross-Platform Safe Zone (TikTok + IG/FB Reels + YT Shorts on 1080x1920)
+SAFE_ZONE_2026 = {
+    "x_min": 65,
+    "x_max": 900,   # width = 835px (clears IG right rail 180px)
+    "y_min": 260,   # clears IG top 250px
+    "y_max": 1260,  # clears IG bottom 660px & TikTok bottom 484px
+    "hook_y": 280,
+    "subtitle_y_max": 1240,  # MarginV = 680 on PlayResY=1920 -> Y=1080..1240
+    "eyeline_cy": 0.35,      # Y ~ 672px (inside 580..680px 1/3 rule)
+    "progress_bar_y": 0,     # flush top edge 5px
+    "progress_bar_h": 5,
+}
+
+
+@dataclass(frozen=True)
+class ColorPalette:
+    name: PaletteName
+    dominant_60: str
+    secondary_30: str
+    accent_10: str
+    lut_file: str
+    lut_opacity: float
+    colorbalance: str
+
+
+@dataclass(frozen=True)
+class FontPairing:
+    name: FontPairingName
+    hook_ttf: str
+    body_ttf: str
+    ass_font_name: str
+
+
+@dataclass(frozen=True)
+class ArchetypeProfile:
+    name: EditingArchetype
+    default_palette: PaletteName
+    default_font_pairing: FontPairingName
+    zoom_scale: float
+    cut_rhythm_sec: float
+    grain_strength: int
+    vignette_rad: str
+    subtitle_font_size: int
+    subtitle_case: Literal["sentence", "title"]
+    broll_mode: Literal["pip", "fullscreen"]
+    use_spec_badge: bool
+    use_lower_third: bool
+    sfx_gain_db: float
+
+
+PALETTES: dict[PaletteName, ColorPalette] = {
+    "skincare_navy": ColorPalette(
+        name="skincare_navy",
+        dominant_60="#0F172A",
+        secondary_30="#F8FAFC",
+        accent_10="#38BDF8",
+        lut_file="slay-05-portrait.cube",
+        lut_opacity=0.30,
+        colorbalance="rm=-0.02:bm=0.03",
+    ),
+    "warm_editorial": ColorPalette(
+        name="warm_editorial",
+        dominant_60="#1C1917",
+        secondary_30="#FAF7F2",
+        accent_10="#D97706",
+        lut_file="slay-01-amber.cube",
+        lut_opacity=0.30,
+        colorbalance="rs=0.02:bs=-0.01",
+    ),
+    "tech_obsidian": ColorPalette(
+        name="tech_obsidian",
+        dominant_60="#09090B",
+        secondary_30="#27272A",
+        accent_10="#10B981",
+        lut_file="slay-03-neon.cube",
+        lut_opacity=0.28,
+        colorbalance="",
+    ),
+    "ugc_slate_yellow": ColorPalette(
+        name="ugc_slate_yellow",
+        dominant_60="#111827",
+        secondary_30="#F3F4F6",
+        accent_10="#FACC15",
+        lut_file="slay-04-film.cube",
+        lut_opacity=0.30,
+        colorbalance="rm=-0.02:bm=0.02",
+    ),
+}
+
+FONT_PAIRINGS: dict[FontPairingName, FontPairing] = {
+    "editorial_luxury": FontPairing(
+        name="editorial_luxury",
+        hook_ttf="PlayfairDisplay-Bold.ttf",
+        body_ttf="PlusJakartaSans-SemiBold.ttf",
+        ass_font_name="Plus Jakarta Sans SemiBold",
+    ),
+    "modern_tech_clean": FontPairing(
+        name="modern_tech_clean",
+        hook_ttf="PlusJakartaSans-ExtraBold.ttf",
+        body_ttf="Inter-SemiBold.ttf",
+        ass_font_name="Inter SemiBold",
+    ),
+    "bold_ugc_impact": FontPairing(
+        name="bold_ugc_impact",
+        hook_ttf="Montserrat-ExtraBold.ttf",
+        body_ttf="DMSans-Bold.ttf",
+        ass_font_name="DM Sans Bold",
+    ),
+    "swiss_documentary": FontPairing(
+        name="swiss_documentary",
+        hook_ttf="SpaceGrotesk-Bold.ttf",
+        body_ttf="Inter-SemiBold.ttf",
+        ass_font_name="Inter SemiBold",
+    ),
+    "warm_humanist": FontPairing(
+        name="warm_humanist",
+        hook_ttf="Lora-SemiBold.ttf",
+        body_ttf="NunitoSans-SemiBold.ttf",
+        ass_font_name="Nunito Sans SemiBold",
+    ),
+}
+
+ARCHETYPES: dict[EditingArchetype, ArchetypeProfile] = {
+    "clean_editorial_minimal": ArchetypeProfile(
+        name="clean_editorial_minimal",
+        default_palette="skincare_navy",
+        default_font_pairing="editorial_luxury",
+        zoom_scale=1.06,
+        cut_rhythm_sec=3.0,
+        grain_strength=2,
+        vignette_rad="PI/11",
+        subtitle_font_size=48,
+        subtitle_case="sentence",
+        broll_mode="pip",
+        use_spec_badge=False,
+        use_lower_third=False,
+        sfx_gain_db=-17.0,
+    ),
+    "kinetic_ugc_hybrid": ArchetypeProfile(
+        name="kinetic_ugc_hybrid",
+        default_palette="ugc_slate_yellow",
+        default_font_pairing="bold_ugc_impact",
+        zoom_scale=1.07,
+        cut_rhythm_sec=2.1,
+        grain_strength=2,
+        vignette_rad="PI/12",
+        subtitle_font_size=50,
+        subtitle_case="title",
+        broll_mode="fullscreen",
+        use_spec_badge=False,
+        use_lower_third=False,
+        sfx_gain_db=-16.0,
+    ),
+    "documentary_calm": ArchetypeProfile(
+        name="documentary_calm",
+        default_palette="warm_editorial",
+        default_font_pairing="swiss_documentary",
+        zoom_scale=1.05,
+        cut_rhythm_sec=4.0,
+        grain_strength=3,
+        vignette_rad="PI/10",
+        subtitle_font_size=46,
+        subtitle_case="sentence",
+        broll_mode="fullscreen",
+        use_spec_badge=False,
+        use_lower_third=True,
+        sfx_gain_db=-18.0,
+    ),
+    "product_spec_commercial": ArchetypeProfile(
+        name="product_spec_commercial",
+        default_palette="skincare_navy",
+        default_font_pairing="modern_tech_clean",
+        zoom_scale=1.07,
+        cut_rhythm_sec=2.5,
+        grain_strength=2,
+        vignette_rad="PI/11",
+        subtitle_font_size=48,
+        subtitle_case="sentence",
+        broll_mode="pip",
+        use_spec_badge=True,
+        use_lower_third=False,
+        sfx_gain_db=-17.0,
+    ),
+    "split_screen_proof": ArchetypeProfile(
+        name="split_screen_proof",
+        default_palette="ugc_slate_yellow",
+        default_font_pairing="bold_ugc_impact",
+        zoom_scale=1.05,
+        cut_rhythm_sec=2.5,
+        grain_strength=2,
+        vignette_rad="PI/12",
+        subtitle_font_size=48,
+        subtitle_case="title",
+        broll_mode="pip",
+        use_spec_badge=True,
+        use_lower_third=False,
+        sfx_gain_db=-17.0,
+    ),
+}
+
+
+def select_archetype_from_context(corpus: str) -> tuple[EditingArchetype, PaletteName, FontPairingName]:
+    """Deterministically select varied archetype, 60-30-10 palette, and font pairing from niche."""
+    lower = corpus.lower()
+
+    if any(k in lower for k in ("before", "after", "perbandingan", "vs ", "komparasi", "demo")):
+        arch: EditingArchetype = "split_screen_proof"
+    elif any(k in lower for k in ("spf", "sunscreen", "spec", "unboxing", "fitur", "gadget", "promo", "keranjang")):
+        arch = "product_spec_commercial"
+    elif any(k in lower for k in ("skincare", "grooming", "kahf", "parfum", "fashion", "kulit", "wajah")):
+        arch = "clean_editorial_minimal"
+    elif any(k in lower for k in ("cerita", "kisah", "profil", "perjalanan", "dokumenter", "sejarah")):
+        arch = "documentary_calm"
+    else:
+        arch = "kinetic_ugc_hybrid"
+
+    profile = ARCHETYPES[arch]
+    palette = profile.default_palette
+    fonts = profile.default_font_pairing
+
+    if any(k in lower for k in ("skincare", "sunscreen", "spf", "kahf", "grooming", "wajah")):
+        palette = "skincare_navy"
+        if arch == "clean_editorial_minimal":
+            fonts = "editorial_luxury"
+    elif any(k in lower for k in ("saas", "coding", "ai ", "tech", "aplikasi", "gadget")):
+        palette = "tech_obsidian"
+        fonts = "modern_tech_clean"
+    elif any(k in lower for k in ("kuliner", "kopi", "vlog", "parenting", "wellness")):
+        palette = "warm_editorial"
+        fonts = "warm_humanist"
+    elif any(k in lower for k in ("edukasi", "finansial", "uang", "saham", "fakta")):
+        palette = "ugc_slate_yellow"
+        fonts = "swiss_documentary" if arch == "documentary_calm" else "bold_ugc_impact"
+
+    return arch, palette, fonts

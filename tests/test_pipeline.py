@@ -27,6 +27,7 @@ from src.editor.smart_crop import smart_reframe_video
 from src.models import CampaignRules, SfxCue, WordToken, ZoomCue
 from src.publishers.notifier import ProgressTracker, render_progress_bar
 from src.rule_parser import parse_campaign_rules
+from src.style_presets import select_archetype_from_context
 from src.security import (
     SensitiveRedactor,
     cleanup_job_workdir,
@@ -127,6 +128,17 @@ def test_word_snapping_and_remap() -> None:
     assert remap_timestamp(5.5, kept) == 3.5
 
 
+def test_style_presets_and_archetype_variety() -> None:
+    arch1, pal1, font1 = select_archetype_from_context("Kahf sunscreen SPF 50 grooming pria")
+    arch2, pal2, font2 = select_archetype_from_context("Before after komparasi aplikasi AI demo")
+    arch3, pal3, font3 = select_archetype_from_context("Kisah perjalanan pendiri brand kopi lokal")
+    assert arch1 in {"clean_editorial_minimal", "product_spec_commercial"}
+    assert pal1 == "skincare_navy"
+    assert arch2 == "split_screen_proof"
+    assert arch3 == "documentary_calm"
+    assert pal3 == "warm_editorial"
+
+
 def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
     assert hex_to_ass_bgr("#FFD400") == "&H0000D4FF"
     words = [
@@ -140,17 +152,24 @@ def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
     assert len(chunks[0]) == 3
 
     ass_single = tmp_path / "single.ass"
-    generate_kinetic_ass(words, ass_single, keywords_highlight=["gagal"], split_screen=False)
+    generate_kinetic_ass(
+        words,
+        ass_single,
+        keywords_highlight=["gagal"],
+        accent_hex="#38BDF8",
+        font_name="Plus Jakarta Sans SemiBold",
+        split_screen=False,
+    )
     content = ass_single.read_text(encoding="utf-8")
     assert "PlayResX: 1080" in content
     assert "PlayResY: 1920" in content
-    assert ",44,140,540,1" in content
-    assert r"\fscx115\fscy115" in content
-    assert "&H0000D4FF" in content
+    assert ",65,180,680,1" in content
+    assert "Plus Jakarta Sans SemiBold,48," in content
+    assert "&H00F8BD38" in content
 
     ass_split = tmp_path / "split.ass"
     generate_kinetic_ass(words, ass_split, split_screen=True)
-    assert r"\pos(492,960)" in ass_split.read_text(encoding="utf-8")
+    assert r"\pos(482,960)" in ass_split.read_text(encoding="utf-8")
 
 
 def test_progress_tracker_bar_and_formatting() -> None:
@@ -351,7 +370,7 @@ def test_end_to_end_render_pipeline_smoke(tmp_path: Path) -> None:
     assert arr is not None and arr.shape == (1920, 1080, 3)
     assert float(np.mean(arr)) > 5.0
 
-    # Verify animated progress bar at t=1.0s is partially filled inside safe zone (x=44..940, y=252..255)
-    bar_slice = arr[254, 44:940]
-    lit_px = int((bar_slice[:, 2] > 160).sum())
-    assert 80 <= lit_px <= 450, f"Unexpected progress bar width at t=1.0s: {lit_px}px"
+    # Verify minimal top-edge progress bar at y=0..4 (t=1.0s) is partially filled
+    bar_slice = arr[2, 0:1080]
+    lit_px = int((np.max(bar_slice, axis=1) > 140).sum())
+    assert 90 <= lit_px <= 480, f"Unexpected progress bar width at t=1.0s: {lit_px}px"

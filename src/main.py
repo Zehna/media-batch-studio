@@ -15,8 +15,13 @@ from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.kinetic_captions import generate_kinetic_ass
 from src.editor.master_render import master_render_clip
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
-from src.editor.smart_crop import smart_reframe_video
+from src.editor.smart_crop import (
+    detect_burned_captions,
+    detect_scene_cuts,
+    smart_reframe_video,
+)
 from src.models import BRollCue, SfxCue, ZoomCue
+from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
 from src.publishers.notifier import (
     ProgressTracker,
@@ -172,13 +177,19 @@ def run_pipeline(
             info = probe_media(main_video)
             cur_stage, cur_pct = 3, 55
             tracker.update(cur_stage, cur_pct, detail="AI Director menyusun cue sheet...", eta_hint="~1 menit")
-            cue_sheet = direct_video_cues(words, max(1.0, info.duration), rules)
+            scene_frames = detect_scene_cuts(main_video, threshold=27.0)
+            scene_times = [round(f / max(1.0, info.fps or 30.0), 2) for f in scene_frames]
+            cue_sheet = direct_video_cues(
+                words, max(1.0, info.duration), rules, scene_times=scene_times
+            )
             logger.info(
-                "DirectorCueSheet ready: window=%.2f-%.2fs lut=%s mode=%s",
+                "DirectorCueSheet ready: arch=%s pal=%s font=%s window=%.2f-%.2fs lut=%s",
+                cue_sheet.archetype,
+                cue_sheet.palette_name,
+                cue_sheet.font_pairing,
                 cue_sheet.start_sec,
                 cue_sheet.end_sec,
                 cue_sheet.color_lut,
-                cue_sheet.framing_mode,
             )
 
             stage_dir = workdir / "stage"
@@ -239,25 +250,38 @@ def run_pipeline(
             )
 
             # Fetch portrait B-Roll
-            brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=cut_info.fps or 30.0)
+            brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0)
 
-            # Kinetic ASS Captions inside Universal Safe Zone
-            generate_kinetic_ass(
-                cut_words,
-                ass_path,
-                keywords_highlight=cue_sheet.caption_keywords_highlight,
-                accent_hex=rules.accent_color_hex,
-                split_screen=crop_res.used_split_screen,
-            )
+            archetype = ARCHETYPES[cue_sheet.archetype]
+            palette = PALETTES[cue_sheet.palette_name]
+            pairing = FONT_PAIRINGS[cue_sheet.font_pairing]
+            active_accent = rules.accent_color_hex.strip() or palette.accent_10
+
+            # Anti-Double-Subtitle check + Clean Editorial ASS Captions
+            has_burned_caps = detect_burned_captions(reframed_segment)
+            final_ass_path: Path | None = None
+            if not has_burned_caps and cut_words:
+                final_ass_path = generate_kinetic_ass(
+                    cut_words,
+                    ass_path,
+                    keywords_highlight=cue_sheet.caption_keywords_highlight,
+                    accent_hex=active_accent,
+                    font_name=pairing.ass_font_name,
+                    font_size=archetype.subtitle_font_size,
+                    text_case=archetype.subtitle_case,
+                    split_screen=crop_res.used_split_screen,
+                )
+            elif has_burned_caps:
+                logger.info("Burned captions detected in source footage; skipping duplicate ASS overlay")
 
             logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
             bgm_path = assets.bgm_files[0] if assets.bgm_files else None
 
             cur_stage, cur_pct = 5, 84
-            tracker.update(cur_stage, cur_pct, detail="Render LUT, Hook, Captions & -14 LUFS...", eta_hint="~20 detik")
+            tracker.update(cur_stage, cur_pct, detail="Render 60-30-10, Hook, Captions & -14 LUFS...", eta_hint="~20 detik")
             master_render_clip(
                 reframed_video=reframed_segment,
-                ass_path=ass_path,
+                ass_path=final_ass_path,
                 cue_sheet=cue_sheet,
                 assets_dir=assets_dir,
                 workdir=stage_dir,
@@ -265,7 +289,7 @@ def run_pipeline(
                 brolls=brolls,
                 logo_path=logo_path,
                 bgm_path=bgm_path,
-                accent_hex=rules.accent_color_hex,
+                accent_hex=active_accent,
                 sfx_cues=remapped_sfx,
             )
 

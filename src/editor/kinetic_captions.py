@@ -1,25 +1,26 @@
-"""Word-by-Word ASS Kinetic Caption Generator locked to Universal 9:16 Safe Zones."""
+"""Clean Editorial Kinetic Captions locked to 2026 Universal 9:16 Safe Zones."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
 from src.models import WordToken
+from src.style_presets import SAFE_ZONE_2026
 
-# Universal Safe Zone for 1080x1920 (TikTok + IG Reels intersection):
-# Top >= 250px, Bottom >= 484px, Left >= 44px, Right >= 140px.
+# Universal 2026 Cross-Platform Safe Zone (TikTok + IG/FB Reels + YT Shorts on 1080x1920):
+# x = [65..900] (width 835px), y = [260..1260], subtitle band y = 1080..1240 -> MarginV = 680.
 SAFE_PLAYRES_X = 1080
 SAFE_PLAYRES_Y = 1920
-SAFE_MARGIN_L = 44
-SAFE_MARGIN_R = 140
-SAFE_MARGIN_V = 540  # Places caption bottom near Y=1380 (inside Y=1180..1380)
+SAFE_MARGIN_L = int(SAFE_ZONE_2026["x_min"])  # 65
+SAFE_MARGIN_R = SAFE_PLAYRES_X - int(SAFE_ZONE_2026["x_max"])  # 180
+SAFE_MARGIN_V = SAFE_PLAYRES_Y - int(SAFE_ZONE_2026["subtitle_y_max"])  # 680
 
 
 def hex_to_ass_bgr(hex_color: str, alpha: int = 0) -> str:
     """Convert #RRGGBB hex string into ASS &HAABBGGRR color code."""
     clean = hex_color.strip().lstrip("#")
     if len(clean) != 6:
-        clean = "FFD400"
+        clean = "38BDF8"
     r = clean[0:2].upper()
     g = clean[2:4].upper()
     b = clean[4:6].upper()
@@ -44,12 +45,21 @@ def _escape_ass(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
+def _format_case(word: str, mode: str, is_first_in_chunk: bool) -> str:
+    if mode == "title":
+        return word.capitalize()
+    # Sentence case: capitalize first word of chunk or preserve existing acronyms (SPF, PA, AI)
+    if word.isupper() and len(word) >= 2:
+        return word
+    return word.capitalize() if is_first_in_chunk else word.lower()
+
+
 def group_words_into_chunks(
     words: list[WordToken],
     max_words: int = 3,
     pause_gap_sec: float = 0.45,
 ) -> list[list[WordToken]]:
-    """Group Whisper words into snappy 1-3 word CapCut-style kinetic chunks."""
+    """Group Whisper words into clean 2-3 word editorial chunks."""
     chunks: list[list[WordToken]] = []
     cur: list[WordToken] = []
     for w in words:
@@ -57,7 +67,7 @@ def group_words_into_chunks(
             gap = w.start - cur[-1].end
             prev_punct = cur[-1].word.endswith((".", "!", "?", ","))
             cur_chars = sum(len(x.word) for x in cur) + len(w.word)
-            if len(cur) >= max_words or gap > pause_gap_sec or prev_punct or cur_chars > 22:
+            if len(cur) >= max_words or gap > pause_gap_sec or prev_punct or cur_chars > 24:
                 chunks.append(cur)
                 cur = []
         cur.append(w)
@@ -66,17 +76,38 @@ def group_words_into_chunks(
     return chunks
 
 
+def _pick_single_keyword_index(chunk: list[WordToken], keyword_set: set[str]) -> int:
+    """Select at most ONE accent keyword index per chunk (60-30-10 rule: 10% accent only)."""
+    for idx, tok in enumerate(chunk):
+        clean = re.sub(r"[^a-z0-9]", "", tok.word.lower())
+        if clean in keyword_set:
+            return idx
+    # Fallback: longest content word (>= 5 chars)
+    best_idx, best_len = -1, 4
+    for idx, tok in enumerate(chunk):
+        clean = re.sub(r"[^a-z0-9]", "", tok.word.lower())
+        if len(clean) > best_len:
+            best_len = len(clean)
+            best_idx = idx
+    return best_idx
+
+
 def generate_kinetic_ass(
     words: list[WordToken],
     output_ass: Path,
     keywords_highlight: list[str] | None = None,
-    accent_hex: str = "#FFD400",
-    font_name: str = "Montserrat ExtraBold",
+    accent_hex: str = "#38BDF8",
+    font_name: str = "Plus Jakarta Sans SemiBold",
+    font_size: int = 48,
+    text_case: str = "sentence",
     split_screen: bool = False,
 ) -> Path:
     """
-    Create ASS subtitle file with max 3 words per display, 115% active-word pop scale,
-    thick 5px black outline, and Universal Safe Zone positioning.
+    Create clean editorial ASS subtitle file:
+    - 42-46px body font, 3px thin dark stroke, zero heavy neon outline
+    - Sentence/Title case (no aggressive ALL CAPS)
+    - At most 1 keyword highlighted per chunk in 10% accent color
+    - Locked strictly inside 2026 Universal Safe Zone (x=65..900, y=1080..1240 -> MarginV=680)
     """
     output_ass.parent.mkdir(parents=True, exist_ok=True)
     accent_ass = hex_to_ass_bgr(accent_hex)
@@ -86,7 +117,7 @@ def generate_kinetic_ass(
 
     alignment = 5 if split_screen else 2
     margin_v = 0 if split_screen else SAFE_MARGIN_V
-    pos_tag = r"{\pos(492,960)}" if split_screen else ""
+    pos_tag = r"{\pos(482,960)}" if split_screen else ""
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -97,7 +128,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Kinetic,{font_name},72,&H00FFFFFF,{accent_ass},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,{alignment},{SAFE_MARGIN_L},{SAFE_MARGIN_R},{margin_v},1
+Style: Clean,{font_name},{font_size},&H00FFFFFF,{accent_ass},&H000F172A,&H66000000,-1,0,0,0,100,100,0,0,1,3,1,{alignment},{SAFE_MARGIN_L},{SAFE_MARGIN_R},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -107,6 +138,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: list[str] = []
 
     for chunk in chunks:
+        kw_idx = _pick_single_keyword_index(chunk, keyword_set)
         for active_idx, active_tok in enumerate(chunk):
             t_start = active_tok.start
             if active_idx + 1 < len(chunk):
@@ -116,21 +148,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             rendered_words: list[str] = []
             for idx, tok in enumerate(chunk):
-                clean = re.sub(r"[^a-z0-9]", "", tok.word.lower())
-                txt = _escape_ass(tok.word.upper())
-                if idx == active_idx:
-                    # Active word: scale 115% pop -> settle to 108% + accent highlight
+                styled_txt = _escape_ass(_format_case(tok.word, text_case, idx == 0))
+                if idx == kw_idx:
+                    # 10% accent color strictly on the single keyword (gentle 106% pop when spoken)
+                    if idx == active_idx:
+                        rendered_words.append(
+                            rf"{{\c{accent_ass}\fscx106\fscy106\t(0,90,\fscx100\fscy100)}}{styled_txt}{{\r}}"
+                        )
+                    else:
+                        rendered_words.append(rf"{{\c{accent_ass}}}{styled_txt}{{\r}}")
+                elif idx == active_idx:
+                    # Crisp clean subtle emphasis without turning every word bright yellow
                     rendered_words.append(
-                        rf"{{\c{accent_ass}\fscx115\fscy115\t(0,90,\fscx108\fscy108)}}{txt}{{\r}}"
+                        rf"{{\fscx105\fscy105\t(0,80,\fscx100\fscy100)}}{styled_txt}{{\r}}"
                     )
-                elif clean in keyword_set:
-                    rendered_words.append(rf"{{\c{accent_ass}}}{txt}{{\r}}")
                 else:
-                    rendered_words.append(txt)
+                    rendered_words.append(styled_txt)
 
             line_text = pos_tag + " ".join(rendered_words)
             events.append(
-                f"Dialogue: 0,{_format_ass_time(t_start)},{_format_ass_time(t_end)},Kinetic,,0,0,0,,{line_text}"
+                f"Dialogue: 0,{_format_ass_time(t_start)},{_format_ass_time(t_end)},Clean,,0,0,0,,{line_text}"
             )
 
     output_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
