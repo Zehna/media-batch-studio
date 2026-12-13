@@ -238,7 +238,7 @@ def _crop_and_resize(
     y0 = max(0, min(src_h - ch, y0))
 
     roi = frame[y0 : y0 + ch, x0 : x0 + cw]
-    interp = cv2.INTER_AREA if cw > out_w else cv2.INTER_LANCZOS4
+    interp = cv2.INTER_AREA if cw > out_w else cv2.INTER_CUBIC
     return cv2.resize(roi, (out_w, out_h), interpolation=interp)
 
 
@@ -454,7 +454,14 @@ def smart_reframe_video(
             frame_idx += 1
     finally:
         cap.release()
-        proc.stdin.close()
+        if proc.stdin is not None:
+            try:
+                if not proc.stdin.closed:
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except OSError:
+                pass
+            proc.stdin = None
         _, err = proc.communicate(timeout=600)
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg smart_crop pipe failed: {err.decode(errors='ignore')[-400:]}")
