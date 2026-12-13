@@ -180,12 +180,17 @@ export default {
     });
 
     if (!ghResp.ok) {
+      const hint =
+        ghResp.status === 403
+          ? "Token GITHUB_DISPATCH_TOKEN butuh izin 'Contents: Read and write' pada repo ini."
+          : "Periksa token & nama repo.";
       await sendTelegramReply(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        `Gagal memicu GitHub Actions (HTTP ${ghResp.status}). Periksa token & nama repo.`
+        `Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${hint}`
       );
-      return new Response("Dispatch Failed", { status: 502 });
+      // Return 200 so Telegram does not retry and spam duplicate error replies
+      return new Response("OK", { status: 200 });
     }
 
     await sendTelegramReply(

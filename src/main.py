@@ -112,8 +112,8 @@ def run_pipeline(
     results: dict = {"dry_run": dry_run, "published": {}, "errors": []}
 
     try:
-        # 2. Ingest Drive assets
-        assets = load_drive_assets(drive_url, workdir)
+        # 2. Ingest Drive assets (including nested links in brief_text / Google Docs)
+        assets = load_drive_assets(drive_url, workdir, extra_text=brief_text)
 
         # 3. Layer 1: Campaign Rule Extractor
         rules = parse_campaign_rules(

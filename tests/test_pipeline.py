@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from docx import Document
 
 from src.director import direct_video_cues, snap_to_word_boundaries
+from src.drive_loader import extract_drive_urls, extract_google_doc_id
 from src.editor.ffprobe_utils import measure_loudness, probe_media, run_ffmpeg
 from src.editor.kinetic_captions import (
     generate_kinetic_ass,
@@ -98,6 +99,15 @@ def test_rule_parser_docx_and_txt(tmp_path: Path) -> None:
     assert rules.min_duration_sec == 15.0
     assert rules.max_duration_sec == 45.0
     assert rules.watermark_filename == "brand_logo.png"
+
+
+def test_google_docs_and_nested_url_extraction() -> None:
+    doc_url = "https://docs.google.com/document/d/1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A/edit?usp=drivesdk"
+    assert extract_google_doc_id(doc_url) == "1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A"
+    body = f"Brief: {doc_url}\nMateri: https://drive.google.com/file/d/17WYJb78VO-thuhI/view)."
+    urls = extract_drive_urls(body)
+    assert len(urls) == 2
+    assert urls[1] == "https://drive.google.com/file/d/17WYJb78VO-thuhI/view"
 
 
 def test_word_snapping_and_remap() -> None:
