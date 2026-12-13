@@ -60,16 +60,59 @@ function detectMode(text) {
 }
 
 async function sendTelegramReply(botToken, chatId, text) {
-  if (!botToken || !chatId) return;
-  await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      disable_web_page_preview: true,
-    }),
-  });
+  if (!botToken || !chatId) return null;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: true,
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.result?.message_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function editTelegramMessage(botToken, chatId, messageId, text) {
+  if (!botToken || !chatId || !messageId) return false;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/editMessageText`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: Number(messageId),
+        text,
+        disable_web_page_preview: true,
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+function buildInitialProgressText(mode) {
+  return [
+    `🎬 Media Batch Studio (${mode})`,
+    "[█░░░░░░░░░] 10%",
+    "",
+    "✅ 1. Job diterima dari Telegram",
+    "⏳ 2. Menghubungi GitHub Actions runner...",
+    "⬜ 3. Unduh aset Drive / Google Docs",
+    "⬜ 4. AI Rule Parser & Transkripsi Whisper",
+    "⬜ 5. Dead-Air Cut & Smart Crop 9:16",
+    "⬜ 6. Render 1080x1920, Captions & -14 LUFS",
+    "⬜ 7. Validasi & Kirim Hasil",
+    "",
+    "⏱️ Estimasi total: ~2–4 menit",
+  ].join("\n");
 }
 
 export default {
@@ -156,6 +199,12 @@ export default {
       sig = await hmacSha256Hex(env.DISPATCH_SHARED_SECRET, `${chatId}:${ts}:${driveUrl}`);
     }
 
+    const statusMsgId = await sendTelegramReply(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      buildInitialProgressText(mode)
+    );
+
     const dispatchUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`;
     const ghResp = await fetch(dispatchUrl, {
       method: "POST",
@@ -175,6 +224,7 @@ export default {
           mode,
           ts,
           sig,
+          status_msg_id: statusMsgId ? String(statusMsgId) : "",
         },
       }),
     });
@@ -184,20 +234,16 @@ export default {
         ghResp.status === 403
           ? "Token GITHUB_DISPATCH_TOKEN butuh izin 'Contents: Read and write' pada repo ini."
           : "Periksa token & nama repo.";
-      await sendTelegramReply(
-        env.TELEGRAM_BOT_TOKEN,
-        chatId,
-        `Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${hint}`
-      );
+      const errText = `❌ Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${hint}`;
+      if (statusMsgId) {
+        await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMsgId, errText);
+      } else {
+        await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, errText);
+      }
       // Return 200 so Telegram does not retry and spam duplicate error replies
       return new Response("OK", { status: 200 });
     }
 
-    await sendTelegramReply(
-      env.TELEGRAM_BOT_TOKEN,
-      chatId,
-      `Job diterima (mode: ${mode}). Pipeline cloud sedang berjalan — hasil akan dikirim privat ke sini.`
-    );
     return new Response("OK", { status: 200 });
   },
 };

@@ -1,8 +1,9 @@
-"""Private Telegram delivery for final links and MP4 fallback payloads."""
+"""Private Telegram delivery and live single-message Progress Bar tracker."""
 from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 
 import requests
@@ -12,11 +13,122 @@ from src.security import REDACTOR
 logger = logging.getLogger(__name__)
 TG_MAX_VIDEO_BYTES = 49 * 1024 * 1024  # Safe under Telegram 50 MB Bot API cap
 
+PIPELINE_STAGES = [
+    "Job diterima & Keamanan",
+    "Unduh aset Drive / Google Docs",
+    "AI Rule Parser & Transkripsi Whisper",
+    "AI Video Director & Dead-Air Cut",
+    "Smart Crop 9:16 & Portrait B-Roll",
+    "Render 1080x1920, Captions & -14 LUFS",
+    "Pre-Flight Validator & Kirim Hasil",
+]
 
-def send_telegram_message(chat_id: str, text: str) -> bool:
+
+def render_progress_bar(pct: int, width: int = 10) -> str:
+    clamped = max(0, min(100, int(pct)))
+    filled = round((clamped / 100.0) * width)
+    return f"[{'█' * filled}{'░' * (width - filled)}] {clamped}%"
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    mins, rem = divmod(secs, 60)
+    return f"{mins}m {rem:02d}s" if mins else f"{rem}d"
+
+
+class ProgressTracker:
+    """Edits a single Telegram message in-place with a live loading bar, stage checklist, and ETA."""
+
+    def __init__(
+        self,
+        chat_id: str,
+        status_msg_id: str | int | None = None,
+        enabled: bool = True,
+        mode_label: str = "auto",
+    ) -> None:
+        self.chat_id = (chat_id or "").strip()
+        self.message_id: int | None = None
+        if status_msg_id:
+            try:
+                self.message_id = int(str(status_msg_id).strip())
+            except ValueError:
+                self.message_id = None
+        self.enabled = enabled and bool(self.chat_id) and bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+        self.mode_label = mode_label
+        self.start_ts = time.monotonic()
+        self._last_text = ""
+
+    def format_card(
+        self,
+        active_idx: int,
+        pct: int,
+        detail: str = "",
+        eta_hint: str = "",
+        failed_reason: str | None = None,
+        done: bool = False,
+    ) -> str:
+        bar = render_progress_bar(100 if done else pct)
+        header = f"🎬 Media Batch Studio ({self.mode_label})"
+        if done:
+            header = f"✅ Media Batch Studio Selesai ({self.mode_label})"
+        elif failed_reason:
+            header = f"❌ Media Batch Studio Terhenti ({self.mode_label})"
+
+        lines = [header, bar, ""]
+        for i, label in enumerate(PIPELINE_STAGES):
+            step_num = i + 1
+            if done or i < active_idx:
+                icon = "✅"
+            elif i == active_idx:
+                icon = "❌" if failed_reason else "⏳"
+            else:
+                icon = "⬜"
+            suffix = f" — {detail}" if (i == active_idx and detail and not done) else ""
+            lines.append(f"{icon} {step_num}. {label}{suffix}")
+
+        elapsed = _format_duration(time.monotonic() - self.start_ts)
+        lines.append("")
+        if failed_reason:
+            lines.append(f"Detail: {REDACTOR.redact_text(failed_reason)[:350]}")
+            lines.append(f"⏱️ Durasi berjalan: {elapsed}")
+        elif done:
+            lines.append(f"⏱️ Total waktu proses: {elapsed}")
+        else:
+            eta_str = f" | Estimasi sisa: {eta_hint}" if eta_hint else ""
+            lines.append(f"⏱️ Berjalan: {elapsed}{eta_str}")
+        return "\n".join(lines)
+
+    def _push(self, text: str) -> None:
+        if not self.enabled or text == self._last_text:
+            return
+        self._last_text = text
+        if self.message_id:
+            if edit_telegram_message(self.chat_id, self.message_id, text):
+                return
+        sent_id = send_telegram_message(self.chat_id, text, return_id=True)
+        if isinstance(sent_id, int):
+            self.message_id = sent_id
+
+    def update(self, active_idx: int, pct: int, detail: str = "", eta_hint: str = "") -> None:
+        self._push(self.format_card(active_idx=active_idx, pct=pct, detail=detail, eta_hint=eta_hint))
+
+    def finish(self) -> None:
+        self._push(self.format_card(active_idx=len(PIPELINE_STAGES), pct=100, done=True))
+
+    def fail(self, active_idx: int, pct: int, reason: str) -> None:
+        self._push(
+            self.format_card(
+                active_idx=active_idx,
+                pct=pct,
+                failed_reason=reason,
+            )
+        )
+
+
+def send_telegram_message(chat_id: str, text: str, return_id: bool = False) -> bool | int | None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id:
-        return False
+        return None if return_id else False
     REDACTOR.register(text)
     try:
         resp = requests.post(
@@ -28,9 +140,36 @@ def send_telegram_message(chat_id: str, text: str) -> bool:
             },
             timeout=30,
         )
+        if return_id:
+            return resp.json().get("result", {}).get("message_id") if resp.ok else None
         return resp.ok
     except Exception as exc:
         logger.warning("Telegram sendMessage failed (%s)", type(exc).__name__)
+        return None if return_id else False
+
+
+def edit_telegram_message(chat_id: str, message_id: int, text: str) -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id or not message_id:
+        return False
+    REDACTOR.register(text)
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "text": text[:4096],
+                "disable_web_page_preview": True,
+            },
+            timeout=20,
+        )
+        if resp.ok:
+            return True
+        if resp.status_code == 400 and "message is not modified" in resp.text.lower():
+            return True
+        return False
+    except Exception:
         return False
 
 

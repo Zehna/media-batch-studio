@@ -26,9 +26,10 @@ jobs:
           RAW_BRIEF: ${{ github.event.client_payload.brief_text }}
           RAW_CHAT_ID: ${{ github.event.client_payload.chat_id }}
           RAW_SIG: ${{ github.event.client_payload.sig }}
+          RAW_STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id }}
         run: |
           set +x
-          for val in "$RAW_DRIVE_URL" "$RAW_CHAT_ID" "$RAW_SIG"; do
+          for val in "$RAW_DRIVE_URL" "$RAW_CHAT_ID" "$RAW_SIG" "$RAW_STATUS_MSG_ID"; do
             if [ -n "$val" ]; then
               echo "::add-mask::$val"
             fi
@@ -39,6 +40,46 @@ jobs:
                 echo "::add-mask::$line"
               fi
             done <<< "$RAW_BRIEF"
+          fi
+
+      - name: Notify Runner Active
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$CHAT_ID" ] && [ -n "$STATUS_MSG_ID" ]; then
+            python3 - <<'PY' || true
+          import json, os, urllib.request
+          msg = (
+              "🎬 Media Batch Studio\n"
+              "[██░░░░░░░░] 20%\n\n"
+              "✅ 1. Job diterima dari Telegram\n"
+              "⏳ 2. Runner GitHub Actions menyiapkan environment...\n"
+              "⬜ 3. Unduh aset Drive / Google Docs\n"
+              "⬜ 4. AI Rule Parser & Transkripsi Whisper\n"
+              "⬜ 5. Dead-Air Cut & Smart Crop 9:16\n"
+              "⬜ 6. Render 1080x1920, Captions & -14 LUFS\n"
+              "⬜ 7. Validasi & Kirim Hasil\n\n"
+              "⏱️ Estimasi sisa: ~2–3 menit"
+          )
+          payload = json.dumps({
+              "chat_id": os.environ["CHAT_ID"],
+              "message_id": int(os.environ["STATUS_MSG_ID"]),
+              "text": msg,
+              "disable_web_page_preview": True,
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/editMessageText",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(req, timeout=10)
+          except Exception:
+              pass
+          PY
           fi
 
       - name: Checkout Repository
@@ -109,6 +150,7 @@ jobs:
           PIPELINE_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'auto' }}
           DISPATCH_TS: ${{ github.event.client_payload.ts }}
           DISPATCH_SIG: ${{ github.event.client_payload.sig }}
+          STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id }}
         run: |
           python -m src.main
 

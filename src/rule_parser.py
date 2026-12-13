@@ -14,7 +14,7 @@ from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
 
 
 def extract_document_text(path: Path) -> str:
@@ -183,6 +183,8 @@ def parse_campaign_rules(
                     parsed = CampaignRules.model_validate_json(resp.text)
                     if requested_mode in {"clip", "thread", "both"}:
                         parsed.mode = requested_mode
+                    elif parsed.mode not in {"clip", "thread", "both"}:
+                        parsed.mode = fallback.mode
                     if not parsed.watermark_filename and logo_files:
                         parsed.watermark_filename = logo_files[0].name
                     if available_luts and parsed.preferred_lut not in available_luts:

@@ -25,6 +25,7 @@ from src.editor.master_render import master_render_clip
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
 from src.editor.smart_crop import smart_reframe_video
 from src.models import CampaignRules, SfxCue, WordToken, ZoomCue
+from src.publishers.notifier import ProgressTracker, render_progress_bar
 from src.rule_parser import parse_campaign_rules
 from src.security import (
     SensitiveRedactor,
@@ -150,6 +151,24 @@ def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
     ass_split = tmp_path / "split.ass"
     generate_kinetic_ass(words, ass_split, split_screen=True)
     assert r"\pos(492,960)" in ass_split.read_text(encoding="utf-8")
+
+
+def test_progress_tracker_bar_and_formatting() -> None:
+    assert render_progress_bar(0) == "[░░░░░░░░░░] 0%"
+    assert render_progress_bar(60) == "[██████░░░░] 60%"
+    assert render_progress_bar(100) == "[██████████] 100%"
+
+    tracker = ProgressTracker(chat_id="6489400727", status_msg_id="42", enabled=False, mode_label="clip")
+    card = tracker.format_card(active_idx=3, pct=55, detail="AI Director...", eta_hint="~1 menit")
+    assert "[██████░░░░] 55%" in card or "[█████░░░░░] 55%" in card
+    assert "✅ 1." in card
+    assert "⏳ 4." in card
+    assert "⬜ 7." in card
+    assert "Estimasi sisa: ~1 menit" in card
+
+    done_card = tracker.format_card(active_idx=7, pct=100, done=True)
+    assert "[██████████] 100%" in done_card
+    assert "Selesai" in done_card
 
 
 def test_thread_generator_and_validator() -> None:

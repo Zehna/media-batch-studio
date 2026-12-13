@@ -9,7 +9,7 @@ from src.models import CampaignRules, ThreadPostPlan, WordToken
 from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
-GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
 
 
 def _clean_post(text: str, forbidden: list[str], limit: int = 490) -> str:

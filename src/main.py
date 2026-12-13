@@ -18,7 +18,11 @@ from src.editor.silence_cut import cut_dead_air, remap_timestamp
 from src.editor.smart_crop import smart_reframe_video
 from src.models import BRollCue, SfxCue, ZoomCue
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
-from src.publishers.notifier import send_telegram_message, send_telegram_video_fallback
+from src.publishers.notifier import (
+    ProgressTracker,
+    send_telegram_message,
+    send_telegram_video_fallback,
+)
 from src.publishers.threads_pub import (
     is_threads_configured,
     publish_threads_chain,
@@ -87,11 +91,21 @@ def run_pipeline(
     output_dir: Path | None = None,
     keep_workdir: bool = False,
     skip_security: bool = False,
+    status_msg_id: str | None = None,
 ) -> dict:
     logger = setup_safe_logging()
     REDACTOR.register(drive_url)
     REDACTOR.register(brief_text)
     REDACTOR.register(chat_id)
+
+    tracker = ProgressTracker(
+        chat_id=chat_id,
+        status_msg_id=status_msg_id or os.getenv("STATUS_MSG_ID"),
+        enabled=not dry_run,
+        mode_label=mode or "auto",
+    )
+    cur_stage = 0
+    cur_pct = 15
 
     # 1. Double validation of ALLOWED_TELEGRAM_CHAT_ID + optional HMAC
     if not skip_security:
@@ -113,9 +127,13 @@ def run_pipeline(
 
     try:
         # 2. Ingest Drive assets (including nested links in brief_text / Google Docs)
+        cur_stage, cur_pct = 1, 28
+        tracker.update(cur_stage, cur_pct, detail="Mengunduh brief & video...", eta_hint="~2 menit")
         assets = load_drive_assets(drive_url, workdir, extra_text=brief_text)
 
         # 3. Layer 1: Campaign Rule Extractor
+        cur_stage, cur_pct = 2, 38
+        tracker.update(cur_stage, cur_pct, detail="Membaca ketentuan brief...", eta_hint="~1.5 menit")
         rules = parse_campaign_rules(
             brief_docs=assets.brief_docs,
             telegram_brief=brief_text,
@@ -123,6 +141,9 @@ def run_pipeline(
             requested_mode=mode,
             available_luts=available_luts,
         )
+        if rules.mode not in {"clip", "thread", "both"}:
+            rules.mode = "clip" if assets.videos else "thread"
+        tracker.mode_label = rules.mode
         logger.info(
             "CampaignRules parsed: mode=%s platforms=%s dur=%.0f-%.0fs",
             rules.mode,
@@ -138,13 +159,19 @@ def run_pipeline(
         if main_video:
             info = probe_media(main_video)
             if info.has_audio:
+                cur_stage, cur_pct = 2, 46
+                tracker.update(cur_stage, cur_pct, detail="Transkripsi audio Whisper...", eta_hint="~1.5 menit")
                 words = transcribe_words(main_video)
         elif rules.mode in {"clip", "both"}:
-            raise FileNotFoundError("No source video found in Drive link for clip mode")
+            raise FileNotFoundError(
+                "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
+            )
 
         # 4. Clip Mode
         if rules.mode in {"clip", "both"} and main_video is not None:
             info = probe_media(main_video)
+            cur_stage, cur_pct = 3, 55
+            tracker.update(cur_stage, cur_pct, detail="AI Director menyusun cue sheet...", eta_hint="~1 menit")
             cue_sheet = direct_video_cues(words, max(1.0, info.duration), rules)
             logger.info(
                 "DirectorCueSheet ready: window=%.2f-%.2fs lut=%s mode=%s",
@@ -189,6 +216,8 @@ def run_pipeline(
             )
 
             # Remove dead air & remap cues onto cut timeline
+            cur_stage, cur_pct = 3, 62
+            tracker.update(cur_stage, cur_pct, detail="Memotong jeda hening...", eta_hint="~50 detik")
             cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
             remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(
                 cue_sheet, cut_res.kept_intervals
@@ -199,6 +228,8 @@ def run_pipeline(
             cut_words = transcribe_words(cut_segment) if cut_info.has_audio else []
 
             # Smart 9:16 active speaker framing + snap-cuts + punch-in zoom
+            cur_stage, cur_pct = 4, 72
+            tracker.update(cur_stage, cur_pct, detail="Active speaker framing & B-roll...", eta_hint="~35 detik")
             crop_res = smart_reframe_video(
                 cut_segment,
                 reframed_segment,
@@ -222,6 +253,8 @@ def run_pipeline(
             logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
             bgm_path = assets.bgm_files[0] if assets.bgm_files else None
 
+            cur_stage, cur_pct = 5, 84
+            tracker.update(cur_stage, cur_pct, detail="Render LUT, Hook, Captions & -14 LUFS...", eta_hint="~20 detik")
             master_render_clip(
                 reframed_video=reframed_segment,
                 ass_path=ass_path,
@@ -236,6 +269,8 @@ def run_pipeline(
                 sfx_cues=remapped_sfx,
             )
 
+            cur_stage, cur_pct = 6, 94
+            tracker.update(cur_stage, cur_pct, detail="Pre-Flight Validator & kirim hasil...", eta_hint="Hampir selesai")
             report = validate_clip(
                 final_mp4,
                 cue_sheet.caption_draft,
@@ -351,7 +386,11 @@ def run_pipeline(
                     "⚠️ Thread Validator error:\n- " + "\n- ".join(t_report.errors),
                 )
 
+        tracker.finish()
         return results
+    except Exception as exc:
+        tracker.fail(cur_stage, cur_pct, str(exc) or type(exc).__name__)
+        raise
     finally:
         if not keep_workdir:
             cleanup_job_workdir(workdir)
@@ -382,6 +421,7 @@ def main() -> int:
     parser.add_argument("--mode", default=os.getenv("PIPELINE_MODE", "auto"))
     parser.add_argument("--ts", default=os.getenv("DISPATCH_TS", ""))
     parser.add_argument("--sig", default=os.getenv("DISPATCH_SIG", ""))
+    parser.add_argument("--status-msg-id", default=os.getenv("STATUS_MSG_ID", ""))
     parser.add_argument("--dry-run", action="store_true", default=os.getenv("DRY_RUN", "").lower() == "true")
     parser.add_argument("--output-dir", default="")
     parser.add_argument("--keep-workdir", action="store_true")
@@ -405,6 +445,7 @@ def main() -> int:
             output_dir=out_dir,
             keep_workdir=args.keep_workdir,
             skip_security=args.skip_security,
+            status_msg_id=args.status_msg_id.strip() or None,
         )
         if args.dry_run:
             # In dry-run local tests, report summary metrics cleanly (never echo tokens/URLs)

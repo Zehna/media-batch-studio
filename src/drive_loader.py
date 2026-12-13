@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import logging
 import re
@@ -40,6 +41,11 @@ def is_drive_folder_url(url: str) -> bool:
 
 def extract_google_doc_id(url: str) -> str | None:
     m = re.search(r"docs\.google\.com/document/d/([A-Za-z0-9_-]+)", url, re.I)
+    return m.group(1) if m else None
+
+
+def extract_drive_file_id(url: str) -> str | None:
+    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?[^#]*\bid=)([A-Za-z0-9_-]+)", url, re.I)
     return m.group(1) if m else None
 
 
@@ -114,6 +120,7 @@ def _download_single_remote(url: str, dest_dir: Path) -> None:
 
     import gdown
 
+    dest_dir.mkdir(parents=True, exist_ok=True)
     sink = io.StringIO()
     with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         if is_drive_folder_url(url):
@@ -125,13 +132,20 @@ def _download_single_remote(url: str, dest_dir: Path) -> None:
                 remaining_ok=True,
             )
         else:
-            gdown.download(
-                url=url,
-                output=str(dest_dir) + "/",
-                quiet=True,
-                fuzzy=True,
-                use_cookies=False,
-            )
+            dl_params = inspect.signature(gdown.download).parameters
+            kwargs: dict = {
+                "output": str(dest_dir) + "/",
+                "quiet": True,
+                "use_cookies": False,
+            }
+            if "fuzzy" in dl_params:
+                kwargs["fuzzy"] = True
+            file_id = extract_drive_file_id(url)
+            if file_id and "id" in dl_params and "fuzzy" not in dl_params:
+                kwargs["id"] = file_id
+            else:
+                kwargs["url"] = url
+            gdown.download(**kwargs)
 
 
 def load_drive_assets(source: str, workdir: Path, extra_text: str = "") -> DriveAssets:
