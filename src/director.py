@@ -11,7 +11,7 @@ from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 
 INDONESIAN_STOPWORDS = {
     "yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pada",
@@ -257,7 +257,9 @@ def direct_video_cues(
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=35000)
+        )
         prompt = (
             "Anda adalah AI Video Director profesional untuk short-form 9:16 (TikTok/IG Reels).\n"
             "Pilih SATU segmen paling kuat berdurasi "
@@ -281,12 +283,14 @@ def direct_video_cues(
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_schema=DirectorCueSheet,
+                        response_json_schema=DirectorCueSheet.model_json_schema(),
                         temperature=0.2,
                     ),
                 )
                 if resp.text:
                     cue = DirectorCueSheet.model_validate_json(resp.text)
+                    if not cue.color_lut.endswith(".cube"):
+                        cue.color_lut = rules.preferred_lut
                     s, e = snap_to_word_boundaries(
                         cue.start_sec, cue.end_sec, words, total_duration
                     )

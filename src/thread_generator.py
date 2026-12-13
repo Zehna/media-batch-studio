@@ -9,7 +9,7 @@ from src.models import CampaignRules, ThreadPostPlan, WordToken
 from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
-GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 
 
 def _clean_post(text: str, forbidden: list[str], limit: int = 490) -> str:
@@ -52,7 +52,9 @@ def generate_thread_posts(
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=35000)
+        )
         prompt = (
             "Susun utasan Threads (3 sampai 5 post berurutan) dengan gaya bahasa natural, "
             "conversational, tajam, dan tidak terasa seperti iklan robot.\n"

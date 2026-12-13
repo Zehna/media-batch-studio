@@ -1,6 +1,7 @@
 """Pydantic v2 data contracts (Single Source of Truth across pipeline stages)."""
 from __future__ import annotations
 
+import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,11 +38,12 @@ class CampaignRules(BaseModel):
             return []
         out: list[str] = []
         for tag in value:
-            clean = str(tag).strip()
-            if not clean:
+            parts = re.findall(r"[A-Za-z0-9_]+", str(tag).lstrip("#").split()[0] if str(tag).strip() else "")
+            if not parts:
                 continue
-            if not clean.startswith("#"):
-                clean = f"#{clean}"
+            clean = f"#{parts[0]}"
+            if clean.lower() in {"#clip", "#thread", "#both"}:
+                continue
             if clean not in out:
                 out.append(clean)
         return out
@@ -53,11 +55,11 @@ class CampaignRules(BaseModel):
             return []
         out: list[str] = []
         for mention in value:
-            clean = str(mention).strip()
-            if not clean:
+            token = str(mention).strip().split()[0] if str(mention).strip() else ""
+            token = re.sub(r"[^A-Za-z0-9_.]", "", token.lstrip("@"))
+            if not token:
                 continue
-            if not clean.startswith("@"):
-                clean = f"@{clean}"
+            clean = f"@{token}"
             if clean not in out:
                 out.append(clean)
         return out
@@ -103,7 +105,7 @@ class DirectorCueSheet(BaseModel):
 
     clip_id: str = "clip_01"
     start_sec: float = Field(ge=0.0)
-    end_sec: float = Field(gt=0.0)
+    end_sec: float = Field(ge=0.1)
     hook_banner_text: str = "POIN PENTING YANG JARANG DIBAHAS"
     color_lut: str = "slay-04-film.cube"
     framing_mode: FramingMode = "auto_asd"

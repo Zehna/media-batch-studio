@@ -14,7 +14,7 @@ from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 
 
 def extract_document_text(path: Path) -> str:
@@ -149,7 +149,9 @@ def parse_campaign_rules(
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=35000)
+        )
         lut_list = ", ".join(available_luts or ["slay-01-amber.cube", "slay-02-fade.cube", "slay-03-neon.cube", "slay-04-film.cube", "slay-05-portrait.cube"])
         logo_list = ", ".join(p.name for p in logo_files) or "none"
 
@@ -185,6 +187,16 @@ def parse_campaign_rules(
                         parsed.watermark_filename = logo_files[0].name
                     if available_luts and parsed.preferred_lut not in available_luts:
                         parsed.preferred_lut = fallback.preferred_lut
+                    # Guarantee explicit #hashtags and @mentions from documents are never dropped
+                    for h in fallback.required_hashtags:
+                        if h.lower() not in {x.lower() for x in parsed.required_hashtags}:
+                            parsed.required_hashtags.append(h)
+                    for m in fallback.required_mentions:
+                        if m.lower() not in {x.lower() for x in parsed.required_mentions}:
+                            parsed.required_mentions.append(m)
+                    for bad in fallback.forbidden_words:
+                        if bad.lower() not in {x.lower() for x in parsed.forbidden_words}:
+                            parsed.forbidden_words.append(bad)
                     return parsed
             except Exception as exc:
                 logger.warning("Gemini rule parser failed on %s (%s)", model_name, type(exc).__name__)
