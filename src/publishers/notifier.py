@@ -260,3 +260,57 @@ def send_telegram_document(chat_id: str, doc_path: Path, caption: str = "") -> b
     except Exception as exc:
         logger.warning("Telegram sendDocument failed (%s)", type(exc).__name__)
         return False
+
+
+def send_telegram_result_card(
+    chat_id: str,
+    title: str,
+    caption: str,
+    thread_posts: list[str] | None = None,
+    miniapp_url: str = "",
+) -> bool:
+    """Send modern v3.5 HTML card with <blockquote expandable> and 1-Tap copy_text inline button."""
+    import html as _html
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id:
+        return False
+    REDACTOR.register(caption)
+
+    clean_title = _html.escape(title.strip() or "Selesai · Lolos Pre-Flight QA")
+    preview_block = caption.strip()
+    if thread_posts:
+        preview_block += "\n\n--- THREADS ---\n" + "\n\n".join(thread_posts)
+    quoted = _html.escape(preview_block[:3200])
+
+    body_html = (
+        f"<b>✅ {clean_title}</b>\n\n"
+        f"<blockquote expandable>{quoted}</blockquote>"
+    )
+    rows: list[list[dict]] = [
+        [{"text": "📋 Copy Caption (1-Tap)", "copy_text": {"text": caption[:256] if len(caption) > 256 else caption}}]
+    ]
+    if thread_posts:
+        joined_threads = "\n\n".join(thread_posts)
+        rows[0].append(
+            {"text": "🧵 Copy Thread", "copy_text": {"text": joined_threads[:256]}}
+        )
+    if miniapp_url:
+        rows.append([{"text": "🚀 Quick Edit / Studio v3.5", "web_app": {"url": miniapp_url}}])
+
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": body_html[:4096],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": rows},
+            },
+            timeout=30,
+        )
+        return resp.ok
+    except Exception as exc:
+        logger.warning("Telegram result card failed (%s)", type(exc).__name__)
+        return False

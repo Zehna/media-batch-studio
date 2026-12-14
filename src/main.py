@@ -23,7 +23,7 @@ from src.editor.smart_crop import (
     detect_scene_cuts,
     smart_reframe_video,
 )
-from src.models import BRollCue, DirectorCueSheet, JobSpec, SfxCue, ZoomCue
+from src.models import BRollCue, DirectorCueSheet, JobSpec, SfxCue, WordToken, ZoomCue
 from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES, get_archetype, get_font_pairing, get_palette
 from src.stt_router import transcribe_audio_smart
 from src.unified_loader import unified_load_assets
@@ -32,6 +32,7 @@ from src.publishers.notifier import (
     ProgressTracker,
     send_telegram_document,
     send_telegram_message,
+    send_telegram_result_card,
     send_telegram_video_fallback,
 )
 from src.publishers.threads_pub import (
@@ -65,6 +66,34 @@ def _resolve_logo(logos: list[Path], preferred_name: str | None) -> Path | None:
             if logo.name.lower() == preferred_name.lower():
                 return logo
     return logos[0]
+
+
+def apply_typo_fixes(words: list[WordToken], typo_spec: str) -> list[WordToken]:
+    """Apply line-by-line `OLD -> NEW` subtitle typo overrides from Quick Edit modal."""
+    if not words or not (typo_spec or "").strip():
+        return words
+    import re
+
+    pairs: list[tuple[str, str]] = []
+    for raw_line in typo_spec.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = re.split(r"\s*(?:->|=>|=)\s*", line, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            pairs.append((parts[0].strip(), parts[1].strip()))
+    if not pairs:
+        return words
+
+    fixed: list[WordToken] = []
+    for tok in words:
+        w = tok.word
+        for old_txt, new_txt in pairs:
+            pattern = re.compile(rf"(?i)\b{re.escape(old_txt)}\b")
+            if pattern.search(w):
+                w = pattern.sub(new_txt, w)
+        fixed.append(tok.model_copy(update={"word": w}))
+    return fixed
 
 
 def _remap_cues(cue_sheet, kept_intervals: list[tuple[float, float]]):
@@ -227,15 +256,32 @@ def run_pipeline(
             req_engine = os.getenv("RENDER_ENGINE", "auto").strip()
             render_engine = req_engine if req_engine in {"auto", "ffmpeg", "hyperframes"} else "auto"
             export_editable = os.getenv("EXPORT_EDITABLE", "").strip().lower() in {"1", "true", "yes"}
+            req_sub = os.getenv("SUBTITLE_STYLE", "editorial").strip()
+            subtitle_style = req_sub if req_sub in {"editorial", "karaoke", "clean_box", "none"} else "editorial"
+            req_motion = os.getenv("MOTION_LEVEL", "dynamic").strip()
+            motion_level = req_motion if req_motion in {"off", "clean", "dynamic"} else "dynamic"
+            req_dur = os.getenv("DURATION_PRESET", "standard").strip()
+            duration_preset = req_dur if req_dur in {"short", "standard", "long"} else "standard"
+            broll_enabled = os.getenv("BROLL_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+            dead_air_enabled = os.getenv("DEAD_AIR_CUT", "true").strip().lower() not in {"0", "false", "no"}
+            override_hook = os.getenv("OVERRIDE_HOOK", "").strip()
+            typo_fixes = os.getenv("TYPO_FIXES", "").strip()
+            miniapp_url = os.getenv("MINIAPP_URL", "").strip()
 
             if max_clips > 1:
                 job_spec = JobSpec(
                     source_url=drive_url,
                     brief_text=brief_text,
                     pipeline_mode=mode,
+                    clip_style_mode=os.getenv("AI_MODE", "viral").strip() or "viral",
                     render_engine=render_engine,
                     framing=framing_mode,
+                    subtitle_style=subtitle_style,
+                    motion_level=motion_level,
+                    duration_preset=duration_preset,
                     max_clips=max_clips,
+                    broll_enabled=broll_enabled,
+                    dead_air_cut=dead_air_enabled,
                     export_editable=export_editable,
                 )
                 cue_sheets: list[DirectorCueSheet] = direct_multi_clips(words, max(1.0, info.duration), rules, job_spec)
@@ -243,7 +289,13 @@ def run_pipeline(
                 single_cue = direct_video_cues(words, max(1.0, info.duration), rules, scene_times=scene_times)
                 if req_frame in valid_frames:
                     single_cue.framing_mode = framing_mode
+                single_cue.subtitle_style = subtitle_style
+                single_cue.motion_level = motion_level
                 cue_sheets = [single_cue]
+
+            for cue_s in cue_sheets:
+                if override_hook:
+                    cue_s.hook_banner_text = override_hook.upper()[:48]
 
             for clip_idx, cue_sheet in enumerate(cue_sheets):
                 logger.info(
@@ -292,9 +344,13 @@ def run_pipeline(
                 )
 
                 cur_stage, cur_pct = 3, 62
-                tracker.update(cur_stage, cur_pct, detail=f"Dead-air cut klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~50 detik")
-                cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
-                remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, cut_res.kept_intervals)
+                if dead_air_enabled:
+                    tracker.update(cur_stage, cur_pct, detail=f"Dead-air cut klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~50 detik")
+                    cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
+                    remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, cut_res.kept_intervals)
+                else:
+                    shutil.copy2(raw_segment, cut_segment)
+                    remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, [(0.0, seg_dur)])
 
                 cut_info = probe_media(cut_segment)
                 cut_words = (
@@ -307,6 +363,8 @@ def run_pipeline(
                     if cut_info.has_audio
                     else []
                 )
+                if typo_fixes:
+                    cut_words = apply_typo_fixes(cut_words, typo_fixes)
 
                 cur_stage, cur_pct = 4, 72
                 tracker.update(cur_stage, cur_pct, detail=f"Smart crop & B-roll klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~35 detik")
@@ -314,11 +372,11 @@ def run_pipeline(
                     cut_segment,
                     reframed_segment,
                     framing_mode=cue_sheet.framing_mode,
-                    zoom_cues=remapped_zooms,
+                    zoom_cues=remapped_zooms if motion_level != "off" else [],
                     scene_threshold=27.0,
                 )
 
-                brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0)
+                brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0) if broll_enabled else []
                 archetype = get_archetype(cue_sheet.archetype)
                 palette = get_palette(cue_sheet.palette_name)
                 pairing = get_font_pairing(cue_sheet.font_pairing)
@@ -326,7 +384,7 @@ def run_pipeline(
 
                 has_burned_caps = detect_burned_captions(reframed_segment)
                 final_ass_path: Path | None = None
-                if not has_burned_caps and cut_words:
+                if subtitle_style != "none" and not has_burned_caps and cut_words:
                     final_ass_path = generate_kinetic_ass(
                         cut_words,
                         ass_path,
@@ -458,6 +516,13 @@ def run_pipeline(
                         send_telegram_message(
                             chat_id,
                             f"✅ Clip {cue_sheet.clip_id} selesai & dipublikasikan:\n" + "\n".join(links),
+                        )
+                    if chat_id:
+                        send_telegram_result_card(
+                            chat_id=chat_id,
+                            title=f"Selesai · {cue_sheet.clip_id} Lolos Pre-Flight QA ({used_engine})",
+                            caption=cue_sheet.caption_draft,
+                            miniapp_url=miniapp_url,
                         )
 
         # 5. Thread Mode

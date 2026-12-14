@@ -1,23 +1,15 @@
 /**
- * Cloudflare Worker: ClipCloud Studio Unified v3.0+ Interactive Telegram & Open Webhook Bridge
- * Free Tier compatible, zero-dependency, zero-echo logging, stateless preset memory via Telegram pinned card.
- *
- * Required Worker Secrets:
- *   - ALLOWED_TELEGRAM_CHAT_ID
- *   - TELEGRAM_BOT_TOKEN
- *   - GITHUB_OWNER
- *   - GITHUB_REPO
- *   - GITHUB_DISPATCH_TOKEN      (Fine-grained PAT with Actions & Contents Read+Write)
- * Optional Worker Secrets:
- *   - TELEGRAM_WEBHOOK_SECRET    (checked against X-Telegram-Bot-Api-Secret-Token)
- *   - DISPATCH_SHARED_SECRET     (HMAC-SHA256 signing & Open API key)
- *   - OPEN_API_KEY               (Dedicated Bearer/X-API-Key for POST /api/dispatch if set)
+ * Cloudflare Worker: ClipCloud Studio Unified v3.5 — Telegram Mini App, Interactive Bot & Open API Bridge
+ * Zero-dependency, AMOLED Mini App served at /app, initData HMAC-SHA256 auth, HTML cards with <blockquote expandable> & copy_text.
  */
+
+import MINIAPP_HTML from "./miniapp.html";
 
 const MEDIA_URL_REGEX =
   /https?:\/\/(?:(?:drive|docs)\.google\.com|(?:www\.|m\.|vm\.|vt\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|fb\.watch|facebook\.com|x\.com|twitter\.com))\/[^\s<>"]+|https?:\/\/[^\s<>"]+\.(?:mp4|mov|mkv|webm)(?:\?[^\s<>"]*)?/i;
 
-const TG_MAX_BOT_DOWNLOAD_BYTES = 20 * 1024 * 1024; // 20 MB Telegram Bot API getFile limit
+const TG_MAX_BOT_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const INIT_DATA_MAX_AGE_SEC = 86400;
 
 const MODE_FROM_CODE = { a: "auto", c: "clip", m: "multi_clip", t: "thread", b: "both" };
 const CODE_FROM_MODE = { auto: "a", clip: "c", multi_clip: "m", thread: "t", both: "b" };
@@ -53,6 +45,13 @@ function decodePreset(code) {
   };
 }
 
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 function constantTimeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   if (a.length !== b.length) return false;
@@ -63,19 +62,27 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-async function hmacSha256Hex(secret, message) {
+async function hmacSha256Raw(keyBytes, message) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
-    enc.encode(secret),
+    keyBytes,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
-  return Array.from(new Uint8Array(sig))
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
+}
+
+function toHex(bytes) {
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+async function hmacSha256Hex(secret, message) {
+  const raw = await hmacSha256Raw(new TextEncoder().encode(secret), message);
+  return toHex(raw);
 }
 
 function parseAllowedChatIds(raw) {
@@ -86,6 +93,82 @@ function parseAllowedChatIds(raw) {
       .map((s) => s.trim())
       .filter(Boolean)
   );
+}
+
+function jsonResp(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+/**
+ * Official Telegram Mini App initData HMAC-SHA256 validator.
+ * Rejects tampered payloads, expired auth_date, and unauthorized user IDs.
+ */
+async function verifyTelegramInitData(initData, botToken, allowedIds) {
+  if (!initData || !botToken) return { ok: false, error: "Missing initData" };
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get("hash") || "";
+    if (!hash) return { ok: false, error: "Missing hash" };
+
+    const authDate = Number(params.get("auth_date") || "0");
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!authDate || Math.abs(nowSec - authDate) > INIT_DATA_MAX_AGE_SEC) {
+      return { ok: false, error: "initData expired" };
+    }
+
+    const pairs = [];
+    for (const [k, v] of params.entries()) {
+      if (k !== "hash") pairs.push(`${k}=${v}`);
+    }
+    pairs.sort();
+    const dataCheckString = pairs.join("\n");
+
+    const secretKey = await hmacSha256Raw(new TextEncoder().encode("WebAppData"), botToken);
+    const computedHex = toHex(await hmacSha256Raw(secretKey, dataCheckString));
+    if (!constantTimeEqual(computedHex, hash.toLowerCase())) {
+      return { ok: false, error: "Invalid initData HMAC" };
+    }
+
+    const userRaw = params.get("user") || "{}";
+    const user = JSON.parse(userRaw);
+    const uid = String(user?.id || "");
+    if (!uid || !allowedIds.has(uid)) {
+      return { ok: false, error: "User not authorized" };
+    }
+    return { ok: true, chatId: uid, user };
+  } catch {
+    return { ok: false, error: "Malformed initData" };
+  }
+}
+
+async function authenticateApiRequest(request, env) {
+  const allowedIds = parseAllowedChatIds(env.ALLOWED_TELEGRAM_CHAT_ID);
+  const initData = request.headers.get("X-Telegram-Init-Data") || "";
+  if (initData) {
+    const tgAuth = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN, allowedIds);
+    if (tgAuth.ok) return { ok: true, chatId: tgAuth.chatId, via: "miniapp" };
+    return { ok: false, error: tgAuth.error, status: 401 };
+  }
+
+  const expectedKey = env.OPEN_API_KEY || env.DISPATCH_SHARED_SECRET || "";
+  if (!expectedKey) {
+    return { ok: false, error: "API auth secret not configured", status: 403 };
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const apiKeyHeader = request.headers.get("X-API-Key") || "";
+  const provided = bearer || apiKeyHeader;
+  if (!provided || !constantTimeEqual(provided, expectedKey)) {
+    return { ok: false, error: "Unauthorized", status: 401 };
+  }
+  const fallbackChatId = Array.from(allowedIds)[0] || "";
+  return { ok: true, chatId: fallbackChatId, via: "apikey" };
 }
 
 function detectJobOverrides(text, basePreset) {
@@ -129,15 +212,16 @@ async function tgCall(botToken, method, body) {
   }
 }
 
-async function sendTelegramReply(botToken, chatId, text, replyMarkup = null) {
+async function sendTelegramReply(botToken, chatId, text, replyMarkup = null, parseMode = "HTML") {
   if (!botToken || !chatId) return null;
   const body = { chat_id: chatId, text, disable_web_page_preview: true };
+  if (parseMode) body.parse_mode = parseMode;
   if (replyMarkup) body.reply_markup = replyMarkup;
   const data = await tgCall(botToken, "sendMessage", body);
   return data?.result?.message_id ?? null;
 }
 
-async function editTelegramMessage(botToken, chatId, messageId, text, replyMarkup = null) {
+async function editTelegramMessage(botToken, chatId, messageId, text, replyMarkup = null, parseMode = "HTML") {
   if (!botToken || !chatId || !messageId) return false;
   const body = {
     chat_id: chatId,
@@ -145,6 +229,7 @@ async function editTelegramMessage(botToken, chatId, messageId, text, replyMarku
     text,
     disable_web_page_preview: true,
   };
+  if (parseMode) body.parse_mode = parseMode;
   if (replyMarkup) body.reply_markup = replyMarkup;
   const data = await tgCall(botToken, "editMessageText", body);
   return Boolean(data?.ok);
@@ -174,7 +259,7 @@ async function pinControlMessage(botToken, chatId, messageId) {
   });
 }
 
-function buildControlPanel(preset) {
+function buildControlPanel(preset, appUrl) {
   const modeLabel = {
     auto: "Auto",
     clip: "Single Clip",
@@ -184,7 +269,7 @@ function buildControlPanel(preset) {
   }[preset.mode] || preset.mode;
   const engLabel = {
     auto: "Hybrid Cerdas",
-    hyperframes: "HyperFrames",
+    hyperframes: "HyperFrames Motion",
     ffmpeg: "FFmpeg Fast",
   }[preset.engine] || preset.engine;
   const frameLabel = {
@@ -197,20 +282,20 @@ function buildControlPanel(preset) {
   const mark = (cond, label) => (cond ? `• ${label}` : label);
 
   const text = [
-    "☁️ ClipCloud Studio Unified v3.0 — Telegram Panel",
+    "<b>☁️ ClipCloud Studio Unified v3.5</b>",
+    `<code>${escapeHtml(modeLabel)} · ${preset.clips}x Klip · ${escapeHtml(engLabel)}</code>`,
+    `Framing: <b>${escapeHtml(frameLabel)}</b> | Open Studio ZIP: <b>${preset.studio ? "AKTIF" : "OFF"}</b>`,
     "",
-    `Mode: ${modeLabel} | Klip: ${preset.clips}x`,
-    `Engine: ${engLabel} | Framing: ${frameLabel}`,
-    `Open Studio ZIP: ${preset.studio ? "AKTIF (editable_project.zip)" : "OFF"}`,
-    "",
-    "Kirim langsung untuk memproses:",
-    "• Link Drive / Docs / YouTube / TikTok / IG / X / MP4 + brief",
-    "• Atau upload Video / ZIP / Brief langsung ke chat ini (<= 20 MB)",
-    `PresetID: ${encodePreset(preset)}`,
+    "<blockquote expandable><b>Cara Cepat Pakai v3.5:</b>\n" +
+      "1. Tap <b>Buka Studio Mini App</b> (atau tombol <b>Open</b> di kiri bawah) untuk 1-Tap Recipe, Live 9:16 Preview &amp; Quick Edit.\n" +
+      "2. Atau langsung kirim link Drive / Docs / YouTube / TikTok / IG / MP4 + brief di chat ini.\n" +
+      "3. Upload video / ZIP &lt;= 20 MB juga didukung langsung!</blockquote>",
+    `<code>PresetID: ${encodePreset(preset)}</code>`,
   ].join("\n");
 
   const keyboard = {
     inline_keyboard: [
+      [{ text: "🚀 Buka ClipCloud Studio v3.5 (Mini App)", web_app: { url: appUrl } }],
       [
         { text: mark(preset.mode === "auto", "Auto"), callback_data: mk("auto", preset.engine, preset.framing, preset.studio, preset.clips) },
         { text: mark(preset.mode === "multi_clip", "Multi"), callback_data: mk("multi_clip", preset.engine, preset.framing, preset.studio, Math.max(3, preset.clips === 1 ? 3 : preset.clips)) },
@@ -244,19 +329,19 @@ function buildControlPanel(preset) {
 }
 
 function buildInitialProgressText(preset, sourceLabel = "") {
-  const extra = sourceLabel ? `\nSumber: ${sourceLabel}` : "";
+  const extra = sourceLabel ? `\nSumber: <code>${escapeHtml(sourceLabel)}</code>` : "";
   return [
-    `🎬 ClipCloud Unified v3.0 (${preset.mode})${extra}`,
-    `⚙️ ${preset.engine} | 📐 ${preset.framing} | 🎞️ ${preset.clips}x | 📦 Studio=${preset.studio ? "ON" : "OFF"}`,
+    `<b>🎬 ClipCloud Studio v3.5 (${escapeHtml(preset.mode)})</b>${extra}`,
+    `<code>${escapeHtml(preset.engine)} · ${escapeHtml(preset.framing)} · ${preset.clips}x Klip · Studio=${preset.studio ? "ON" : "OFF"}</code>`,
     "[█░░░░░░░░░] 10%",
     "",
-    "✅ 1. Job diterima dari Telegram",
+    "✅ 1. Job diterima &amp; terverifikasi",
     "⏳ 2. Menghubungi GitHub Actions runner...",
     "⬜ 3. Unduh aset Drive / YT / TikTok / TG",
-    "⬜ 4. AI Rule Parser & STT Groq / Whisper",
-    "⬜ 5. Dead-Air Cut & Smart Crop 9:16",
-    "⬜ 6. Render 1080x1920, Captions & -14 LUFS",
-    "⬜ 7. Validasi & Kirim Hasil",
+    "⬜ 4. AI Rule Parser &amp; STT Groq / Whisper",
+    "⬜ 5. Dead-Air Cut &amp; Smart Crop 9:16",
+    "⬜ 6. Render 1080x1920, Captions &amp; -14 LUFS",
+    "⬜ 7. Validasi QA &amp; Kirim Hasil",
     "",
     "⏱️ Estimasi total: ~2–4 menit",
   ].join("\n");
@@ -264,26 +349,20 @@ function buildInitialProgressText(preset, sourceLabel = "") {
 
 function buildGuideText() {
   return [
-    "📖 Panduan Cepat ClipCloud Studio Unified v3.0",
+    "<b>📖 Panduan Cepat ClipCloud Studio v3.5</b>",
     "",
-    "1. Kirim Link Sumber + Brief Opsional:",
-    "   • Google Drive / Google Docs",
-    "   • YouTube / Shorts / TikTok / IG Reels / FB / X",
-    "   • URL langsung .mp4/.mov",
-    "",
-    "2. Upload File Langsung ke Bot (<= 20 MB):",
-    "   • Video MP4/MOV atau ZIP (berisi video + brief PDF/TXT + logo PNG)",
-    "",
-    "3. Flag Opsional di Pesan:",
-    "   • Mode: #clip #multi #thread #both",
-    "   • Engine: #hyperframes #fast",
-    "   • Framing & Studio: #split #blur #studio #3clip",
-    "",
-    "Perintah: /menu • /status • /cancel • /help",
+    "<blockquote expandable><b>1. Lewat Mini App (Disarankan):</b>\n" +
+      "Tap tombol <b>Open</b> di kiri bawah kolom chat untuk membuka Studio AMOLED v3.5 dengan Resep 1-Tap, Live 9:16 Preview, Studio Tuning Drawer, Riwayat Sync &amp; Quick Edit.\n\n" +
+      "<b>2. Lewat Chat Langsung:</b>\n" +
+      "• Link Google Drive / Docs / YouTube / TikTok / IG Reels / FB / X / MP4\n" +
+      "• Upload Video / ZIP langsung ke chat (&lt;= 20 MB)\n\n" +
+      "<b>3. Flag Opsional:</b>\n" +
+      "#clip #multi #thread #both #hyperframes #fast #split #blur #studio #3clip</blockquote>",
+    "Perintah: <code>/menu</code> · <code>/studio</code> · <code>/status</code> · <code>/cancel</code>",
   ].join("\n");
 }
 
-async function fetchGitHubRuns(env, perPage = 5) {
+async function fetchGitHubRuns(env, perPage = 8) {
   const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/runs?per_page=${perPage}`;
   const resp = await fetch(url, {
     headers: {
@@ -298,14 +377,15 @@ async function fetchGitHubRuns(env, perPage = 5) {
   return data?.workflow_runs || [];
 }
 
-async function formatStatusCard(env) {
+async function formatStatusCard(env, appUrl) {
   const runs = await fetchGitHubRuns(env, 5);
   const keyboard = {
     inline_keyboard: [
+      [{ text: "🚀 Buka Tab Hasil & Quick Edit", web_app: { url: appUrl } }],
       [
         { text: "🔄 Refresh", callback_data: "act:status" },
         { text: "🛑 Batal Aktif", callback_data: "act:cancel" },
-        { text: "🎛️ Panel v3", callback_data: "act:menu" },
+        { text: "🎛️ Panel v3.5", callback_data: "act:menu" },
       ],
     ],
   };
@@ -315,7 +395,7 @@ async function formatStatusCard(env) {
   if (!runs.length) {
     return { text: "📭 Belum ada riwayat run di repository.", keyboard };
   }
-  const lines = [`📊 Status GitHub Actions (${env.GITHUB_OWNER}/${env.GITHUB_REPO})`, ""];
+  const lines = [`<b>📊 Status GitHub Actions (${escapeHtml(env.GITHUB_OWNER)}/${escapeHtml(env.GITHUB_REPO)})</b>`, ""];
   for (const r of runs) {
     let icon = "⏳";
     if (r.status === "completed") {
@@ -324,10 +404,26 @@ async function formatStatusCard(env) {
     const label = r.status === "completed" ? r.conclusion : r.status;
     const shortName = (r.name || r.event || "Workflow").replace("Media Batch Studio ", "");
     const started = r.created_at ? r.created_at.slice(11, 16) + " UTC" : "";
-    lines.push(`${icon} #${r.run_number} ${shortName} — ${label} (${started})`);
-    lines.push(`   ${r.html_url}`);
+    lines.push(`${icon} <b>#${r.run_number}</b> ${escapeHtml(shortName)} — <code>${escapeHtml(label)}</code> (${started})`);
+    lines.push(`   <a href="${r.html_url}">Open Log GitHub</a>`);
   }
   return { text: lines.join("\n"), keyboard };
+}
+
+async function cancelSingleRun(env, runId) {
+  const resp = await fetch(
+    `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/runs/${runId}/cancel`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "media-batch-studio-worker",
+      },
+    }
+  );
+  return resp.ok || resp.status === 202;
 }
 
 async function cancelActiveRuns(env) {
@@ -337,21 +433,9 @@ async function cancelActiveRuns(env) {
   if (!active.length) return "ℹ️ Tidak ada proses GitHub Actions yang sedang berjalan.";
   let cancelled = 0;
   for (const r of active) {
-    const resp = await fetch(
-      `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/runs/${r.id}/cancel`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "media-batch-studio-worker",
-        },
-      }
-    );
-    if (resp.ok || resp.status === 202) cancelled++;
+    if (await cancelSingleRun(env, r.id)) cancelled++;
   }
-  return `🛑 Menghentikan ${cancelled}/${active.length} run aktif di GitHub Actions.`;
+  return `🛑 Menghentikan <b>${cancelled}/${active.length}</b> run aktif di GitHub Actions.`;
 }
 
 async function dispatchGitHubCampaign(env, payload) {
@@ -372,46 +456,72 @@ async function dispatchGitHubCampaign(env, payload) {
   });
 }
 
-async function handleOpenDispatch(request, env) {
-  const expectedKey = env.OPEN_API_KEY || env.DISPATCH_SHARED_SECRET || "";
-  if (!expectedKey) {
-    return new Response(JSON.stringify({ ok: false, error: "API auth secret not configured" }), {
-      status: 403,
-      headers: { "Content-Type": "application/json" },
-    });
+async function handleApiHealth(request, env) {
+  const auth = await authenticateApiRequest(request, env);
+  if (!auth.ok) return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
+
+  const hasTg = Boolean(env.TELEGRAM_BOT_TOKEN && env.ALLOWED_TELEGRAM_CHAT_ID);
+  const hasGh = Boolean(env.GITHUB_DISPATCH_TOKEN && env.GITHUB_OWNER && env.GITHUB_REPO);
+  let ghLive = false;
+  if (hasGh) {
+    const runs = await fetchGitHubRuns(env, 1);
+    ghLive = runs !== null;
   }
-  const authHeader = request.headers.get("Authorization") || "";
-  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  const apiKeyHeader = request.headers.get("X-API-Key") || "";
-  const provided = bearer || apiKeyHeader;
-  if (!constantTimeEqual(provided, expectedKey)) {
-    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
-      status: 401,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
+  const hasSecurity = Boolean(env.DISPATCH_SHARED_SECRET || env.OPEN_API_KEY);
+  const checks = [
+    { name: "Telegram Mini App & Bot API", ok: hasTg, detail: "initData HMAC-SHA256 & Chat Mirror" },
+    { name: "GitHub Actions Cloud Runner", ok: ghLive, detail: `${env.GITHUB_OWNER || "-"}/${env.GITHUB_REPO || "-"}` },
+    { name: "Zero-Echo Security & Open API", ok: hasSecurity, detail: "HMAC-SHA256 + Bearer Auth" },
+  ];
+  const passed = checks.filter((c) => c.ok).length;
+  return jsonResp({
+    ok: true,
+    version: "3.5",
+    score: `${passed}/${checks.length}`,
+    all_ready: passed === checks.length,
+    checks,
+  });
+}
+
+async function handleApiRuns(request, env) {
+  const auth = await authenticateApiRequest(request, env);
+  if (!auth.ok) return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
+
+  const runs = await fetchGitHubRuns(env, 10);
+  if (!runs) return jsonResp({ ok: false, error: "Gagal mengambil daftar runs dari GitHub API" }, 502);
+
+  const mapped = runs.map((r) => {
+    const wfName = r.name || "ClipCloud Run";
+    const isPhone = wfName.toLowerCase().includes("omalauncher") || r.event === "workflow_dispatch";
+    return {
+      id: r.id,
+      run_number: r.run_number,
+      title: wfName.replace("Media Batch Studio ", "").replace("ClipCloud ", ""),
+      source: isPhone ? "Omalauncher HP" : "Telegram / Mini App",
+      status: r.status,
+      conclusion: r.conclusion || "",
+      html_url: r.html_url,
+      time_label: r.created_at ? r.created_at.replace("T", " ").slice(0, 16) + " UTC" : "",
+    };
+  });
+  return jsonResp({ ok: true, runs: mapped });
+}
+
+async function handleApiGenerate(request, env, origin, isRerender = false) {
+  const auth = await authenticateApiRequest(request, env);
+  if (!auth.ok) return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
 
   let body;
   try {
     body = await request.json();
   } catch {
-    return new Response(JSON.stringify({ ok: false, error: "Invalid JSON body" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" },
-    });
+    return jsonResp({ ok: false, error: "Invalid JSON body" }, 400);
   }
 
   const sourceUrl = String(body.source_url || body.drive_url || "").trim();
-  if (!sourceUrl) {
-    return new Response(JSON.stringify({ ok: false, error: "source_url or drive_url required" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
+  if (!sourceUrl) return jsonResp({ ok: false, error: "source_url atau drive_url wajib diisi" }, 400);
 
-  const allowedIds = parseAllowedChatIds(env.ALLOWED_TELEGRAM_CHAT_ID);
-  const fallbackChatId = Array.from(allowedIds)[0] || "";
-  const chatId = String(body.chat_id || fallbackChatId);
+  const chatId = String(body.chat_id || auth.chatId || "");
   const ts = String(Math.floor(Date.now() / 1000));
   let sig = "";
   if (env.DISPATCH_SHARED_SECRET) {
@@ -419,15 +529,32 @@ async function handleOpenDispatch(request, env) {
   }
 
   const preset = {
-    mode: String(body.mode || "auto"),
+    mode: String(body.mode || (isRerender ? "clip" : "auto")),
     engine: String(body.render_engine || "auto"),
     framing: String(body.framing || "auto_asd"),
     studio: Boolean(body.export_editable),
     clips: Math.max(1, Math.min(5, Number(body.max_clips || 1))),
   };
+  const appUrl = `${origin}/app`;
+  const actionsUrl = `https://github.com/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions`;
+
   let statusMsgId = "";
   if (body.mirror_telegram !== false && env.TELEGRAM_BOT_TOKEN && chatId) {
-    const mid = await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, buildInitialProgressText(preset));
+    const label = isRerender ? `Quick Edit (run_${body.run_id || "custom"})` : auth.via === "miniapp" ? "Telegram Mini App v3.5" : "Open API";
+    const mid = await sendTelegramReply(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      buildInitialProgressText(preset, label),
+      {
+        inline_keyboard: [
+          [
+            { text: "🔍 Open Log GitHub", url: actionsUrl },
+            { text: "🛑 Cancel Run", callback_data: "act:cancel" },
+          ],
+          [{ text: "🚀 Buka Studio Mini App", web_app: { url: appUrl } }],
+        ],
+      }
+    );
     if (mid) statusMsgId = String(mid);
   }
 
@@ -436,28 +563,30 @@ async function handleOpenDispatch(request, env) {
     drive_url: sourceUrl,
     brief_text: String(body.brief_text || "").slice(0, 4000),
     mode: preset.mode,
+    ai_mode: String(body.ai_mode || "viral"),
     render_engine: preset.engine,
     framing: preset.framing,
+    subtitle_style: String(body.subtitle_style || "editorial"),
+    motion_level: String(body.motion_level || "dynamic"),
+    duration_preset: String(body.duration_preset || "standard"),
     max_clips: String(preset.clips),
+    broll_enabled: body.broll_enabled === false ? "false" : "true",
+    dead_air_cut: body.dead_air_cut === false ? "false" : "true",
     export_editable: preset.studio ? "true" : "false",
+    override_hook: String(body.override_hook || "").slice(0, 120),
+    typo_fixes: String(body.typo_fixes || "").slice(0, 1000),
     ts,
     sig,
     status_msg_id: statusMsgId,
   });
 
   if (!ghResp.ok) {
-    return new Response(JSON.stringify({ ok: false, github_status: ghResp.status }), {
-      status: 502,
-      headers: { "Content-Type": "application/json" },
-    });
+    return jsonResp({ ok: false, error: `GitHub Actions HTTP ${ghResp.status}` }, 502);
   }
-  return new Response(JSON.stringify({ ok: true, dispatched: true, mode: preset.mode }), {
-    status: 202,
-    headers: { "Content-Type": "application/json" },
-  });
+  return jsonResp({ ok: true, dispatched: true, mode: preset.mode, rerender: isRerender }, 202);
 }
 
-async function handleCallbackQuery(cb, env, allowedIds) {
+async function handleCallbackQuery(cb, env, allowedIds, appUrl) {
   const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
   if (!allowedIds.has(chatId)) {
     await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Unauthorized");
@@ -468,27 +597,27 @@ async function handleCallbackQuery(cb, env, allowedIds) {
 
   if (data.startsWith("cfg:")) {
     const preset = decodePreset(data);
-    const panel = buildControlPanel(preset);
+    const panel = buildControlPanel(preset, appUrl);
     await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId, panel.text, panel.keyboard);
     await pinControlMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId);
     await answerCallback(
       env.TELEGRAM_BOT_TOKEN,
       cb.id,
-      `${preset.mode} | ${preset.engine} | ${preset.framing} | ${preset.clips}x | Studio=${preset.studio ? "ON" : "OFF"}`
+      `${preset.mode} | ${preset.engine} | ${preset.framing} | ${preset.clips}x`
     );
     return new Response("OK", { status: 200 });
   }
 
   if (data === "act:menu") {
     const preset = await readPinnedPreset(env.TELEGRAM_BOT_TOKEN, chatId);
-    const panel = buildControlPanel(preset);
+    const panel = buildControlPanel(preset, appUrl);
     await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId, panel.text, panel.keyboard);
-    await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Panel v3.0 aktif");
+    await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Panel v3.5 aktif");
     return new Response("OK", { status: 200 });
   }
 
   if (data === "act:status") {
-    const st = await formatStatusCard(env);
+    const st = await formatStatusCard(env, appUrl);
     await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId, st.text, st.keyboard);
     await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Status diperbarui");
     return new Response("OK", { status: 200 });
@@ -496,7 +625,7 @@ async function handleCallbackQuery(cb, env, allowedIds) {
 
   if (data === "act:cancel") {
     const msg = await cancelActiveRuns(env);
-    const st = await formatStatusCard(env);
+    const st = await formatStatusCard(env, appUrl);
     await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId, `${msg}\n\n${st.text}`, st.keyboard);
     await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Selesai");
     return new Response("OK", { status: 200 });
@@ -504,9 +633,21 @@ async function handleCallbackQuery(cb, env, allowedIds) {
 
   if (data === "act:help") {
     await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, msgId, buildGuideText(), {
-      inline_keyboard: [[{ text: "🎛️ Kembali ke Panel v3", callback_data: "act:menu" }, { text: "📊 Status", callback_data: "act:status" }]],
+      inline_keyboard: [
+        [{ text: "🚀 Buka Studio Mini App v3.5", web_app: { url: appUrl } }],
+        [
+          {
+            text: "📋 Copy Contoh Prompt (1-Tap)",
+            copy_text: { text: "https://youtu.be/VIDEO_ID Wajib @brand #promo #hyperframes #studio #3clip" },
+          },
+        ],
+        [
+          { text: "🎛️ Kembali ke Panel", callback_data: "act:menu" },
+          { text: "📊 Status", callback_data: "act:status" },
+        ],
+      ],
     });
-    await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Panduan v3.0");
+    await answerCallback(env.TELEGRAM_BOT_TOKEN, cb.id, "Panduan v3.5");
     return new Response("OK", { status: 200 });
   }
 
@@ -549,25 +690,53 @@ function extractTelegramMediaAttachment(msg) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const appUrl = `${url.origin}/app`;
 
+    // 1. Mini App HTML & Health Discovery
     if (request.method === "GET") {
-      return new Response(
-        JSON.stringify({ ok: true, service: "media-batch-studio-bridge", version: "3.1" }),
-        {
+      if (url.pathname === "/app" || url.pathname === "/miniapp") {
+        return new Response(MINIAPP_HTML, {
           status: 200,
-          headers: { "Content-Type": "application/json" },
-        }
-      );
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      if (url.pathname === "/api/health") {
+        return handleApiHealth(request, env);
+      }
+      if (url.pathname === "/api/runs") {
+        return handleApiRuns(request, env);
+      }
+      return jsonResp({
+        ok: true,
+        service: "media-batch-studio-bridge",
+        version: "3.5",
+        miniapp: "/app",
+      });
     }
 
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
 
-    if (url.pathname === "/api/dispatch") {
-      return handleOpenDispatch(request, env);
+    // 2. Mini App & Open Webhook REST APIs
+    if (url.pathname === "/api/dispatch" || url.pathname === "/api/generate") {
+      return handleApiGenerate(request, env, url.origin, false);
+    }
+    if (url.pathname === "/api/rerender") {
+      return handleApiGenerate(request, env, url.origin, true);
+    }
+    const cancelMatch = url.pathname.match(/^\/api\/runs\/(\d+)\/cancel$/);
+    if (cancelMatch) {
+      const auth = await authenticateApiRequest(request, env);
+      if (!auth.ok) return jsonResp({ ok: false, error: auth.error }, auth.status || 401);
+      const ok = await cancelSingleRun(env, cancelMatch[1]);
+      return jsonResp({ ok }, ok ? 200 : 502);
     }
 
+    // 3. Telegram Webhook Secret Check
     if (env.TELEGRAM_WEBHOOK_SECRET) {
       const provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
       if (!constantTimeEqual(provided, env.TELEGRAM_WEBHOOK_SECRET)) {
@@ -585,7 +754,7 @@ export default {
     const allowedIds = parseAllowedChatIds(env.ALLOWED_TELEGRAM_CHAT_ID);
 
     if (update?.callback_query) {
-      return await handleCallbackQuery(update.callback_query, env, allowedIds);
+      return await handleCallbackQuery(update.callback_query, env, allowedIds, appUrl);
     }
 
     const msg = update?.message || update?.edited_message;
@@ -601,9 +770,9 @@ export default {
     const rawText = (msg.text || msg.caption || "").trim();
     const cmdLower = rawText.split(/\s+/)[0].toLowerCase().replace(/@.+$/, "");
 
-    if (["/start", "/menu", "/settings", "/update", "/v3"].includes(cmdLower)) {
+    if (["/start", "/menu", "/settings", "/update", "/v3", "/studio"].includes(cmdLower)) {
       const preset = await readPinnedPreset(env.TELEGRAM_BOT_TOKEN, chatId);
-      const panel = buildControlPanel(preset);
+      const panel = buildControlPanel(preset, appUrl);
       const sentId = await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, panel.text, panel.keyboard);
       if (sentId) await pinControlMessage(env.TELEGRAM_BOT_TOKEN, chatId, sentId);
       return new Response("OK", { status: 200 });
@@ -611,13 +780,22 @@ export default {
 
     if (cmdLower === "/help") {
       await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, buildGuideText(), {
-        inline_keyboard: [[{ text: "🎛️ Buka Panel v3.0", callback_data: "act:menu" }, { text: "📊 Status Run", callback_data: "act:status" }]],
+        inline_keyboard: [
+          [{ text: "🚀 Buka Studio Mini App v3.5", web_app: { url: appUrl } }],
+          [
+            {
+              text: "📋 Copy Contoh Prompt (1-Tap)",
+              copy_text: { text: "https://youtu.be/VIDEO_ID Wajib @brand #promo #hyperframes #studio #3clip" },
+            },
+          ],
+          [{ text: "🎛️ Panel v3.5", callback_data: "act:menu" }, { text: "📊 Status Run", callback_data: "act:status" }],
+        ],
       });
       return new Response("OK", { status: 200 });
     }
 
     if (cmdLower === "/status") {
-      const st = await formatStatusCard(env);
+      const st = await formatStatusCard(env, appUrl);
       await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, st.text, st.keyboard);
       return new Response("OK", { status: 200 });
     }
@@ -625,7 +803,7 @@ export default {
     if (cmdLower === "/cancel") {
       const msgRes = await cancelActiveRuns(env);
       await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, msgRes, {
-        inline_keyboard: [[{ text: "📊 Cek Status", callback_data: "act:status" }, { text: "🎛️ Panel v3.0", callback_data: "act:menu" }]],
+        inline_keyboard: [[{ text: "📊 Cek Status", callback_data: "act:status" }, { text: "🚀 Studio v3.5", web_app: { url: appUrl } }]],
       });
       return new Response("OK", { status: 200 });
     }
@@ -635,7 +813,7 @@ export default {
 
     if (!urlMatch && !tgAttach) {
       const preset = await readPinnedPreset(env.TELEGRAM_BOT_TOKEN, chatId);
-      const panel = buildControlPanel(preset);
+      const panel = buildControlPanel(preset, appUrl);
       await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, panel.text, panel.keyboard);
       return new Response("OK", { status: 200 });
     }
@@ -653,9 +831,9 @@ export default {
         await sendTelegramReply(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
-          `⚠️ File Telegram '${tgAttach.file_name}' berukuran ${mb} MB (batas unduh Bot API adalah 20 MB).\n\nKirim link Google Drive / YouTube / TikTok / MP4, atau unggah dari aplikasi ClipCloud HP di Omalauncher.`,
+          `⚠️ File Telegram <code>${escapeHtml(tgAttach.file_name)}</code> berukuran <b>${mb} MB</b> (batas unduh Bot API 20 MB).\n\nKirim link Google Drive / YouTube / TikTok / MP4, atau gunakan <b>ClipCloud Studio Mini App</b> / aplikasi Omalauncher HP.`,
           {
-            inline_keyboard: [[{ text: "🎛️ Panel v3.0", callback_data: "act:menu" }, { text: "📖 Panduan", callback_data: "act:help" }]],
+            inline_keyboard: [[{ text: "🚀 Buka Studio Mini App", web_app: { url: appUrl } }, { text: "📖 Panduan", callback_data: "act:help" }]],
           }
         );
         return new Response("OK", { status: 200 });
@@ -674,12 +852,19 @@ export default {
       sig = await hmacSha256Hex(env.DISPATCH_SHARED_SECRET, `${chatId}:${ts}:${mediaUrl}`);
     }
 
+    const actionsUrl = `https://github.com/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions`;
     const statusMsgId = await sendTelegramReply(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       buildInitialProgressText(finalPreset, sourceLabel),
       {
-        inline_keyboard: [[{ text: "🛑 Batalkan", callback_data: "act:cancel" }, { text: "📊 Status Actions", callback_data: "act:status" }]],
+        inline_keyboard: [
+          [
+            { text: "🔍 Open Log GitHub", url: actionsUrl },
+            { text: "🛑 Cancel Run", callback_data: "act:cancel" },
+          ],
+          [{ text: "🚀 Buka Studio Mini App", web_app: { url: appUrl } }],
+        ],
       }
     );
 
@@ -702,7 +887,7 @@ export default {
         ghResp.status === 403
           ? "Token GITHUB_DISPATCH_TOKEN butuh izin 'Contents: Read and write' & 'Actions: Read and write'."
           : "Periksa token & nama repo.";
-      const errText = `❌ Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${hint}`;
+      const errText = `❌ Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${escapeHtml(hint)}`;
       const edited = await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMsgId, errText);
       if (!edited) {
         await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, errText);

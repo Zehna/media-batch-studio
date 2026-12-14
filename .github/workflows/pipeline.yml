@@ -172,10 +172,19 @@ jobs:
           BRIEF_TEXT: ${{ github.event.client_payload.brief_text }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           PIPELINE_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'auto' }}
+          AI_MODE: ${{ github.event.client_payload.ai_mode || 'viral' }}
           RENDER_ENGINE: ${{ github.event.client_payload.render_engine || 'auto' }}
           FRAMING_MODE: ${{ github.event.client_payload.framing || 'auto_asd' }}
+          SUBTITLE_STYLE: ${{ github.event.client_payload.subtitle_style || 'editorial' }}
+          MOTION_LEVEL: ${{ github.event.client_payload.motion_level || 'dynamic' }}
+          DURATION_PRESET: ${{ github.event.client_payload.duration_preset || 'standard' }}
           MAX_CLIPS: ${{ github.event.client_payload.max_clips || '1' }}
+          BROLL_ENABLED: ${{ github.event.client_payload.broll_enabled || 'true' }}
+          DEAD_AIR_CUT: ${{ github.event.client_payload.dead_air_cut || 'true' }}
           EXPORT_EDITABLE: ${{ github.event.client_payload.export_editable || 'false' }}
+          OVERRIDE_HOOK: ${{ github.event.client_payload.override_hook || '' }}
+          TYPO_FIXES: ${{ github.event.client_payload.typo_fixes || '' }}
+          MINIAPP_URL: "https://media-batch-studio-bridge.bennyzxhg.workers.dev/app"
           DISPATCH_TS: ${{ github.event.client_payload.ts }}
           DISPATCH_SIG: ${{ github.event.client_payload.sig }}
           STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id }}

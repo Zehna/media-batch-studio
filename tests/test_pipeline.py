@@ -781,3 +781,59 @@ def test_matrix_cli_prepare_render_package_smoke(tmp_path: Path, monkeypatch) ->
     report = json.loads((out_dir / "clip_01_report.json").read_text(encoding="utf-8"))
     assert report["passed"] is True
 
+
+def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -> None:
+    from src.main import apply_typo_fixes
+    from src.publishers.notifier import send_telegram_result_card
+
+    words = [
+        WordToken(word="Bahan", start=0.1, end=0.4),
+        WordToken(word="beritabel,", start=0.45, end=0.9),
+        WordToken(word="tidak", start=0.95, end=1.2),
+        WordToken(word="rentak.", start=1.25, end=1.6),
+    ]
+    fixed = apply_typo_fixes(words, "BERITABEL -> BREATHABLE\nRENTAK -> RENTAN")
+    assert [w.word for w in fixed] == ["Bahan", "BREATHABLE,", "tidak", "RENTAN."]
+
+    sent_payload = {}
+
+    class _DummyPostResp:
+        ok = True
+
+    def _fake_post(url, json=None, timeout=None):
+        sent_payload["url"] = url
+        sent_payload["json"] = json
+        return _DummyPostResp()
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "99999:DUMMY_BOT")
+    monkeypatch.setattr("src.publishers.notifier.requests.post", _fake_post)
+    ok = send_telegram_result_card(
+        chat_id="6489400727",
+        title="Selesai · 5 Klip Lolos Pre-Flight QA",
+        caption="Boxer vs Segitiga? Cek penjelasan dokter #edukasi",
+        thread_posts=["1/4 Ini thread pembuka.", "2/4 Detail lanjutan."],
+        miniapp_url="https://media-batch-studio-bridge.bennyzxhg.workers.dev/app",
+    )
+    assert ok is True
+    assert sent_payload["json"]["parse_mode"] == "HTML"
+    assert "<blockquote expandable>" in sent_payload["json"]["text"]
+    kb = sent_payload["json"]["reply_markup"]["inline_keyboard"]
+    assert kb[0][0]["copy_text"]["text"].startswith("Boxer vs Segitiga?")
+    assert kb[1][0]["web_app"]["url"].endswith("/app")
+
+    miniapp_src = (PROJECT_ROOT / "worker" / "miniapp.html").read_text(encoding="utf-8")
+    for token in (
+        "--bg-canvas: #070a12",
+        "--bg-card: #111726",
+        "--bg-elevated: #192234",
+        "telegram-web-app.js",
+        "tg.MainButton",
+        "tg.HapticFeedback",
+        "tg.BackButton",
+        "Live 9:16 Preview",
+        "Studio Tuning Drawer",
+        "Quick Edit",
+    ):
+        assert token in miniapp_src, f"Missing v3.5 UI Craft contract token: {token}"
+
+

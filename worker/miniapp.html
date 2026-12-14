@@ -1,0 +1,1904 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#070a12" />
+  <title>ClipCloud Studio v3.5</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg-canvas: #070a12;
+      --bg-card: #111726;
+      --bg-elevated: #192234;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-active: rgba(245, 158, 11, 0.58);
+      --inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #f59e0b;
+      --accent-rgb: 245, 158, 11;
+      --accent-ink: #070a12;
+      --success: #10b981;
+      --danger: #ef4444;
+      --radius-card: 14px;
+      --radius-chip: 10px;
+      --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Inter", "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.4;
+      min-height: 100vh;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Dynamic Mode Ambient Aura */
+    .aura-backdrop {
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 280px;
+      pointer-events: none;
+      z-index: 0;
+      background: radial-gradient(
+        110% 90% at 50% -15%,
+        rgba(var(--accent-rgb), 0.14) 0%,
+        rgba(var(--accent-rgb), 0.04) 48%,
+        rgba(7, 10, 18, 0) 100%
+      );
+      transition: background 320ms var(--ease-spring);
+    }
+
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      max-width: 480px;
+      margin: 0 auto;
+      padding: 14px 14px calc(88px + var(--safe-bottom));
+    }
+    body.in-tg .app-shell {
+      padding-bottom: calc(28px + var(--safe-bottom));
+    }
+
+    /* Header */
+    .top-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .brand-title {
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      margin: 0;
+    }
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .brand-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 99px;
+      background: var(--accent);
+      box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.8);
+      display: inline-block;
+    }
+    .health-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      min-height: 32px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.34);
+      color: #6ee7b7;
+      font-size: 11px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .health-pill.warn {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.35);
+      color: #fcd34d;
+    }
+    .health-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 99px;
+      background: var(--success);
+    }
+    .health-pill.warn .health-dot { background: #f59e0b; }
+
+    /* Sliding Pill Segmented Bar */
+    .tab-bar {
+      position: relative;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      padding: 4px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      box-shadow: var(--inner-glow);
+      margin-bottom: 14px;
+    }
+    .tab-pill-bg {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 4px;
+      width: calc((100% - 8px) / 4);
+      background: var(--text-primary);
+      border-radius: 9px;
+      transition: transform 220ms var(--ease-spring);
+      z-index: 0;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    }
+    .tab-btn {
+      position: relative;
+      z-index: 1;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      font-weight: 700;
+      font-size: 12.5px;
+      min-height: 36px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: color 180ms ease;
+    }
+    .tab-btn.active {
+      color: #070a12;
+    }
+
+    .tab-panel { display: none; animation: fadeIn 180ms ease; }
+    .tab-panel.active { display: block; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Section Labels & Cards */
+    .sec-label {
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin: 0 0 8px 2px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--inner-glow);
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .spring-tap {
+      transition: transform 200ms var(--ease-spring), border-color 180ms ease, background 180ms ease;
+    }
+    .spring-tap:active {
+      transform: scale(0.97);
+    }
+
+    /* 1-Tap Horizontal Snap-Scroll Recipe Cards */
+    .recipe-rail {
+      display: flex;
+      gap: 9px;
+      overflow-x: auto;
+      scroll-snap-type: x mandatory;
+      padding-bottom: 4px;
+      margin-bottom: 12px;
+      scrollbar-width: none;
+    }
+    .recipe-rail::-webkit-scrollbar { display: none; }
+    .recipe-card {
+      flex: 0 0 138px;
+      scroll-snap-align: start;
+      border-radius: 13px;
+      padding: 11px 11px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      text-align: left;
+      cursor: pointer;
+      color: #fff;
+      position: relative;
+      overflow: hidden;
+      min-height: 76px;
+    }
+    .recipe-card.selected {
+      box-shadow: 0 0 0 2px #fff, inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
+    .recipe-card[data-theme="amber"] {
+      background: linear-gradient(145deg, #d97706 0%, #92400e 100%);
+    }
+    .recipe-card[data-theme="cyan"] {
+      background: linear-gradient(145deg, #0284c7 0%, #0f3d63 100%);
+    }
+    .recipe-card[data-theme="teal"] {
+      background: linear-gradient(145deg, #0d9488 0%, #114346 100%);
+    }
+    .recipe-card[data-theme="violet"] {
+      background: linear-gradient(145deg, #7c3aed 0%, #3b1c78 100%);
+    }
+    .recipe-name {
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      margin-bottom: 4px;
+    }
+    .recipe-meta {
+      font-size: 10.5px;
+      line-height: 1.3;
+      color: rgba(255, 255, 255, 0.86);
+    }
+
+    /* Smart URL / Brief Input */
+    .input-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .input-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .platform-badge {
+      display: none;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: rgba(var(--accent-rgb), 0.18);
+      color: var(--accent);
+      border: 1px solid rgba(var(--accent-rgb), 0.35);
+    }
+    .platform-badge.show { display: inline-flex; }
+    .paste-btn {
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border-radius: 8px;
+      padding: 5px 11px;
+      min-height: 30px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .field-input, .field-textarea {
+      width: 100%;
+      background: #0a0f1c;
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      color: var(--text-primary);
+      padding: 10px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 160ms ease;
+    }
+    .field-input:focus, .field-textarea:focus {
+      border-color: rgba(var(--accent-rgb), 0.65);
+    }
+    .field-input::placeholder, .field-textarea::placeholder {
+      color: var(--text-muted);
+    }
+    .brief-mini {
+      margin-top: 7px;
+      font-size: 12px;
+      padding: 8px 11px;
+    }
+
+    /* Core Controls + Live 9:16 Mini Preview Grid */
+    .studio-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1.32fr) minmax(112px, 0.86fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .core-card {
+      margin-bottom: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 9px;
+    }
+    .seg-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .chip-btn {
+      min-height: 42px;
+      border-radius: var(--radius-chip);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      padding: 6px 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+    }
+    .chip-btn.active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: rgba(255, 255, 255, 0.25);
+      box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.28);
+    }
+    .engine-cycle {
+      width: 100%;
+      min-height: 42px;
+      border-radius: var(--radius-chip);
+      border: 1px solid rgba(var(--accent-rgb), 0.48);
+      background: rgba(var(--accent-rgb), 0.1);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 8px 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .engine-cycle span.tag {
+      font-size: 10px;
+      color: var(--accent);
+      font-weight: 800;
+    }
+    .aura-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .aura-chip {
+      min-height: 36px;
+      border-radius: 9px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .aura-chip.active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: transparent;
+    }
+    .core-summary {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 2px;
+    }
+    .mini-step-group {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .mini-step {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-weight: 800;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* Live 9:16 Mini Preview Card */
+    .preview-card {
+      margin-bottom: 0;
+      padding: 9px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .preview-title {
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+    }
+    .phone-frame {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 9 / 16;
+      max-height: 205px;
+      border-radius: 12px;
+      background: linear-gradient(180deg, #10192d 0%, #090e1a 100%);
+      border: 1.5px solid rgba(var(--accent-rgb), 0.52);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px 7px 14px;
+      box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.55);
+    }
+    .preview-progress {
+      position: absolute;
+      top: 0;
+      left: 0;
+      height: 3px;
+      width: 62%;
+      background: var(--accent);
+    }
+    .safe-zone-guide {
+      position: absolute;
+      inset: 14px 12px 26px 8px;
+      border: 1px dashed rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      pointer-events: none;
+    }
+    .preview-hook {
+      position: relative;
+      z-index: 2;
+      margin: 4px auto 0;
+      padding: 3px 6px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #fff;
+      font-size: 8px;
+      font-weight: 800;
+      text-align: center;
+      max-width: 94%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: 0.02em;
+    }
+    .preview-stage {
+      position: relative;
+      z-index: 1;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .preview-stage svg {
+      width: 78%;
+      height: 78%;
+      opacity: 0.88;
+    }
+    .preview-sub {
+      position: relative;
+      z-index: 2;
+      margin: 0 auto 4px;
+      text-align: center;
+      font-size: 9.5px;
+      font-weight: 900;
+      letter-spacing: 0.02em;
+      padding: 2px 7px;
+      border-radius: 5px;
+      transition: all 180ms ease;
+    }
+    .preview-sub.style-editorial {
+      color: var(--accent);
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+      text-transform: uppercase;
+    }
+    .preview-sub.style-karaoke {
+      background: var(--accent);
+      color: #070a12;
+      text-transform: uppercase;
+    }
+    .preview-sub.style-clean {
+      background: rgba(7, 10, 18, 0.84);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-weight: 700;
+      text-transform: none;
+    }
+
+    /* Collapsible Studio Tuning Trigger Row */
+    .drawer-trigger {
+      width: 100%;
+      min-height: 54px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--inner-glow);
+      padding: 11px 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text-primary);
+    }
+    .drawer-trigger-title {
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .drawer-trigger-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+    .drawer-trigger-cta {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    /* Sticky Web Fallback CTA (Hidden when inside Telegram Native MainButton) */
+    .web-cta-dock {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 20;
+      padding: 10px 14px calc(12px + var(--safe-bottom));
+      background: linear-gradient(180deg, rgba(7, 10, 18, 0) 0%, rgba(7, 10, 18, 0.96) 28%);
+    }
+    body.in-tg .web-cta-dock { display: none; }
+    .web-cta-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      max-width: 452px;
+      margin: 0 auto;
+      min-height: 54px;
+      border: 0;
+      border-radius: 13px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(var(--accent-rgb), 0.34);
+    }
+    .web-cta-main {
+      font-size: 13.5px;
+      font-weight: 900;
+      letter-spacing: 0.02em;
+    }
+    .web-cta-sub {
+      font-size: 10.5px;
+      font-weight: 700;
+      opacity: 0.85;
+    }
+
+    /* Slide-Up Drawers & Modals */
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(3, 6, 14, 0.78);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .sheet-panel {
+      width: 100%;
+      max-width: 480px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: #0d1320;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 20px 20px 0 0;
+      padding: 16px 15px calc(18px + var(--safe-bottom));
+      box-shadow: 0 -16px 40px rgba(0, 0, 0, 0.65);
+      animation: slideUp 220ms var(--ease-spring);
+    }
+    @keyframes slideUp {
+      from { transform: translateY(36px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .sheet-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .sheet-title { font-size: 16px; font-weight: 800; margin: 0; }
+    .sheet-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+    .sheet-close {
+      min-width: 34px;
+      min-height: 34px;
+      border-radius: 99px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 15px;
+      cursor: pointer;
+    }
+
+    /* Visual Wireframe Framing Cards */
+    .visual-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .visual-card {
+      background: var(--bg-card);
+      border: 1.5px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 10px 7px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      color: var(--text-secondary);
+      min-height: 98px;
+      justify-content: center;
+    }
+    .visual-card.active {
+      border-color: var(--accent);
+      background: rgba(var(--accent-rgb), 0.12);
+      color: var(--text-primary);
+      box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.35);
+    }
+    .visual-card-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-align: center;
+    }
+
+    /* Typography Sample Badges inside Subtitle Selector */
+    .typo-sample {
+      padding: 5px 8px;
+      border-radius: 7px;
+      font-size: 11px;
+      line-height: 1.1;
+      text-align: center;
+    }
+    .typo-sample.ed {
+      color: #f8fafc;
+      font-weight: 900;
+      letter-spacing: 0.02em;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+    }
+    .typo-sample.kar {
+      background: #f59e0b;
+      color: #070a12;
+      font-weight: 900;
+      letter-spacing: 0.03em;
+    }
+    .typo-sample.box {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #e2e8f0;
+      font-weight: 700;
+    }
+
+    /* Motion 3-Way Segmented */
+    .seg-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+
+    /* 2x2 Pro Feature Toggles */
+    .toggle-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .toggle-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      cursor: pointer;
+      min-height: 54px;
+      text-align: left;
+    }
+    .toggle-card.active {
+      border-color: rgba(var(--accent-rgb), 0.45);
+      background: var(--bg-elevated);
+    }
+    .toggle-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+    .toggle-sub { font-size: 10px; color: var(--text-secondary); margin-top: 2px; }
+    .switch-pill {
+      flex: 0 0 34px;
+      height: 20px;
+      border-radius: 99px;
+      background: #334155;
+      position: relative;
+      transition: background 180ms ease;
+    }
+    .switch-pill::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 99px;
+      background: #fff;
+      transition: transform 180ms var(--ease-spring);
+    }
+    .toggle-card.active .switch-pill {
+      background: var(--accent);
+    }
+    .toggle-card.active .switch-pill::after {
+      transform: translateX(14px);
+    }
+
+    .sheet-apply-btn {
+      width: 100%;
+      min-height: 48px;
+      border-radius: 12px;
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 13px;
+      font-weight: 900;
+      letter-spacing: 0.03em;
+      cursor: pointer;
+    }
+
+    /* Preset Archetype Cards */
+    .preset-item {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .swatch-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .swatch {
+      width: 18px;
+      height: 18px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+
+    /* Runs History & Shimmer Skeletons */
+    .skeleton-card {
+      height: 108px;
+      border-radius: var(--radius-card);
+      margin-bottom: 10px;
+      background: linear-gradient(90deg, #111726 25%, #192234 50%, #111726 75%);
+      background-size: 200% 100%;
+      animation: shimmer 1.2s infinite linear;
+      border: 1px solid var(--border-hairline);
+    }
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .run-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .run-title { font-size: 13px; font-weight: 800; color: var(--text-primary); }
+    .run-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 9px;
+    }
+    .qa-badge {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 3px 8px;
+      border-radius: 99px;
+      background: rgba(16, 185, 129, 0.14);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+    .qa-badge.info {
+      background: rgba(14, 165, 233, 0.14);
+      color: #7dd3fc;
+      border-color: rgba(14, 165, 233, 0.3);
+    }
+    .qa-badge.warn {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.3);
+    }
+    .qa-badge.err {
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+    .run-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    .act-btn {
+      min-height: 38px;
+      border-radius: 9px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 700;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .act-btn.primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: transparent;
+    }
+    .act-btn.danger {
+      background: rgba(239, 68, 68, 0.15);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .act-btn.full {
+      grid-column: 1 / -1;
+      border-color: rgba(var(--accent-rgb), 0.35);
+      color: var(--accent);
+    }
+
+    /* Setup List */
+    .setup-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 12.5px;
+    }
+    .setup-row:last-child { border-bottom: 0; }
+    .code-box {
+      background: #0a0f1c;
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #cbd5e1;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      left: 50%;
+      top: 14px;
+      transform: translateX(-50%) translateY(-80px);
+      z-index: 90;
+      background: #192234;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #f8fafc;
+      padding: 10px 15px;
+      border-radius: 12px;
+      font-size: 12.5px;
+      font-weight: 700;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+      transition: transform 240ms var(--ease-spring);
+      max-width: 92vw;
+      text-align: center;
+    }
+    .toast.show { transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="aura-backdrop"></div>
+  <div id="toast" class="toast"></div>
+
+  <div class="app-shell">
+    <!-- Compact Header + API Health Pill -->
+    <header class="top-header">
+      <div>
+        <h1 class="brand-title">ClipCloud Studio</h1>
+        <div class="brand-sub">
+          <span class="brand-dot"></span>
+          <span id="headerSubtitle">v3.5 Unified · Mode Viral Aktif</span>
+        </div>
+      </div>
+      <button id="healthPill" class="health-pill spring-tap" type="button" onclick="refreshHealth(true)">
+        <span class="health-dot"></span>
+        <span id="healthText">API 3/3 OK</span>
+      </button>
+    </header>
+
+    <!-- 4-Tab Sliding Pill Segmented Bar -->
+    <nav class="tab-bar" aria-label="Navigasi Studio">
+      <div id="tabPillBg" class="tab-pill-bg"></div>
+      <button class="tab-btn active" data-tab="buat" data-idx="0" type="button">Buat</button>
+      <button class="tab-btn" data-tab="preset" data-idx="1" type="button">Preset</button>
+      <button class="tab-btn" data-tab="hasil" data-idx="2" type="button">Hasil</button>
+      <button class="tab-btn" data-tab="setup" data-idx="3" type="button">Setup</button>
+    </nav>
+
+    <!-- TAB 1: BUAT -->
+    <section id="tab-buat" class="tab-panel active">
+      <div class="sec-label"><span>Resep 1-Tap</span><span style="color:var(--text-secondary);text-transform:none;letter-spacing:0">Geser &gt;</span></div>
+      <div class="recipe-rail" id="recipeRail">
+        <button class="recipe-card spring-tap selected" data-recipe="podcast_viral" data-theme="amber" type="button">
+          <div class="recipe-name">Podcast Viral</div>
+          <div class="recipe-meta">5 Klip · HyperFrames<br/>Auto ASD · Dynamic</div>
+        </button>
+        <button class="recipe-card spring-tap" data-recipe="edukasi_vox" data-theme="cyan" type="button">
+          <div class="recipe-name">Edukasi Vox</div>
+          <div class="recipe-meta">3 Klip · B-Roll PiP<br/>Editorial 2026</div>
+        </button>
+        <button class="recipe-card spring-tap" data-recipe="ugc_campaign" data-theme="teal" type="button">
+          <div class="recipe-name">UGC Campaign</div>
+          <div class="recipe-meta">Brief + 4 Threads<br/>Auto-Publish Siap</div>
+        </button>
+        <button class="recipe-card spring-tap" data-recipe="sinematik_reel" data-theme="violet" type="button">
+          <div class="recipe-name">Sinematik Reel</div>
+          <div class="recipe-meta">1 Klip · LUT + Motion<br/>Open Studio ZIP</div>
+        </button>
+      </div>
+
+      <!-- Smart URL & Brief Input -->
+      <div class="card">
+        <div class="input-head">
+          <div class="input-title">
+            <span>Link Video / Drive / Docs</span>
+            <span id="platformBadge" class="platform-badge">YouTube</span>
+          </div>
+          <button class="paste-btn spring-tap" type="button" onclick="pasteFromClipboard()">Paste</button>
+        </div>
+        <input id="sourceUrlInput" class="field-input" type="url" inputmode="url"
+               placeholder="https://youtube.com/watch?v=... atau link Drive/Docs/TikTok" />
+        <input id="briefInput" class="field-input brief-mini" type="text"
+               placeholder="Brief opsional: Wajib @brand #promo (durasi 15-45 detik)..." />
+      </div>
+
+      <!-- Core Controls + Live 9:16 Mini Preview -->
+      <div class="studio-split">
+        <div class="card core-card">
+          <div class="sec-label" style="margin-bottom:2px"><span>Kontrol Inti</span></div>
+          <div class="seg-2">
+            <button id="modeMultiBtn" class="chip-btn spring-tap active" type="button" onclick="setPipelineMode('multi_clip')">Multi-Clip</button>
+            <button id="modeCampBtn" class="chip-btn spring-tap" type="button" onclick="setPipelineMode('both')">Campaign</button>
+          </div>
+          <button id="engineCycleBtn" class="engine-cycle spring-tap" type="button" onclick="cycleEngine()">
+            <span id="engineCycleText">Engine: HyperFrames Motion</span>
+            <span class="tag">Ganti</span>
+          </button>
+          <div class="aura-row">
+            <button class="aura-chip spring-tap active" data-aimode="viral" type="button" onclick="setAiMode('viral')">Viral</button>
+            <button class="aura-chip spring-tap" data-aimode="edukasi" type="button" onclick="setAiMode('edukasi')">Edukasi</button>
+            <button class="aura-chip spring-tap" data-aimode="podcast" type="button" onclick="setAiMode('podcast')">Podcast</button>
+          </div>
+          <div class="core-summary">
+            <span id="coreSummaryText">5 Klip · 35-65s · ~2.5 mnt</span>
+            <span class="mini-step-group">
+              <button class="mini-step spring-tap" type="button" onclick="stepClips(-1)" aria-label="Kurangi klip">-</button>
+              <button class="mini-step spring-tap" type="button" onclick="stepClips(1)" aria-label="Tambah klip">+</button>
+            </span>
+          </div>
+        </div>
+
+        <div class="card preview-card">
+          <div class="preview-title">Live 9:16 Preview</div>
+          <div class="phone-frame" id="livePhoneFrame">
+            <div class="preview-progress"></div>
+            <div class="safe-zone-guide"></div>
+            <div class="preview-hook" id="previewHookText">BOXER vs SEGITIGA</div>
+            <div class="preview-stage" id="previewWireframe"></div>
+            <div class="preview-sub style-editorial" id="previewSubText">PILIH AMAN!</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Progressive Disclosure: Studio Tuning Drawer Trigger -->
+      <button class="drawer-trigger spring-tap" type="button" onclick="openDrawer('tuningDrawer')">
+        <div>
+          <div class="drawer-trigger-title">Studio Tuning &amp; Pro Drawer</div>
+          <div id="drawerSummaryText" class="drawer-trigger-sub">Auto ASD · Editorial 2026 · Dynamic · Open ZIP</div>
+        </div>
+        <span class="drawer-trigger-cta">Buka &gt;</span>
+      </button>
+    </section>
+
+    <!-- TAB 2: PRESET -->
+    <section id="tab-preset" class="tab-panel">
+      <div class="sec-label"><span>Creative Direction Archetypes (v3.5)</span></div>
+      <div id="presetList"></div>
+    </section>
+
+    <!-- TAB 3: HASIL & QUICK EDIT -->
+    <section id="tab-hasil" class="tab-panel">
+      <div class="top-header" style="margin-bottom:10px">
+        <div>
+          <div style="font-size:15px;font-weight:800">Riwayat &amp; Quick Edit</div>
+          <div style="font-size:11px;color:var(--text-secondary)">Sinkron Telegram Bot + Omalauncher HP</div>
+        </div>
+        <button class="paste-btn spring-tap" type="button" onclick="loadRuns(true)">Sync: ALL</button>
+      </div>
+      <div id="runsContainer"></div>
+    </section>
+
+    <!-- TAB 4: SETUP -->
+    <section id="tab-setup" class="tab-panel">
+      <div class="card">
+        <div class="sec-label"><span>Kesehatan Bridge &amp; Cloud Runner</span></div>
+        <div id="setupChecklist">
+          <div class="setup-row"><span>Memeriksa status API...</span><span class="qa-badge info">Cek</span></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="sec-label"><span>Open Webhook API (/api/dispatch)</span></div>
+        <div class="code-box" id="webhookSnippet">POST https://media-batch-studio-bridge.bennyzxhg.workers.dev/api/dispatch
+Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
+{"source_url":"https://youtu.be/...","mode":"multi_clip","render_engine":"hyperframes","export_editable":true}</div>
+      </div>
+      <div class="card">
+        <div class="sec-label"><span>Optimasi Kecepatan (Opsional Secrets)</span></div>
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">
+          • <b>GROQ_API_KEY</b>: Transkripsi VOD panjang 10x lebih cepat via Whisper Large-v3-Turbo.<br/>
+          • <b>YT_COOKIES</b>: Akses video YouTube/IG/TikTok berbatas login.<br/>
+          • <b>PEXELS_API_KEY</b>: B-Roll portrait tambahan selain Pixabay &amp; Openverse CC0.
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Web Fallback Sticky CTA (automatically hidden inside Telegram WebApp where MainButton takes over) -->
+  <div class="web-cta-dock">
+    <button id="webMainCta" class="web-cta-btn spring-tap" type="button" onclick="submitGenerate()">
+      <span id="webCtaTitle" class="web-cta-main">MULAI GENERATE (5 KLIP)</span>
+      <span id="webCtaSub" class="web-cta-sub">HyperFrames · Dynamic · Open ZIP</span>
+    </button>
+  </div>
+
+  <!-- STUDIO TUNING DRAWER -->
+  <div id="tuningDrawer" class="sheet-backdrop" onclick="if(event.target===this) closeActiveModal()">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <div>
+          <h2 class="sheet-title">Studio Tuning Drawer</h2>
+          <div class="sheet-sub">Visual Selectors · Haptic Feedback Aktif</div>
+        </div>
+        <button class="sheet-close spring-tap" type="button" onclick="closeActiveModal()" aria-label="Tutup">✕</button>
+      </div>
+
+      <div class="sec-label"><span>Framing &amp; Crop 9:16 (Wireframe)</span></div>
+      <div class="visual-grid-3">
+        <button class="visual-card spring-tap active" data-framing="auto_asd" type="button" onclick="setFraming('auto_asd')">
+          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
+            <circle cx="17" cy="19" r="5.5" fill="currentColor" opacity="0.9"/>
+            <path d="M9 36c0-4.4 3.6-8 8-8s8 3.6 8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span class="visual-card-label">Auto ASD 9:16</span>
+        </button>
+        <button class="visual-card spring-tap" data-framing="split_screen" type="button" onclick="setFraming('split_screen')">
+          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
+            <line x1="3" y1="26" x2="31" y2="26" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="17" cy="14" r="4" fill="currentColor" opacity="0.85"/>
+            <circle cx="17" cy="38" r="4" fill="currentColor" opacity="0.85"/>
+          </svg>
+          <span class="visual-card-label">Split 50:50</span>
+        </button>
+        <button class="visual-card spring-tap" data-framing="blur_fit" type="button" onclick="setFraming('blur_fit')">
+          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.45"/>
+            <rect x="5" y="17" width="24" height="18" rx="3" fill="currentColor" opacity="0.88"/>
+          </svg>
+          <span class="visual-card-label">Blur Fit 9:16</span>
+        </button>
+      </div>
+
+      <div class="sec-label"><span>Gaya Subtitle (Live Typography)</span></div>
+      <div class="visual-grid-3">
+        <button class="visual-card spring-tap active" data-sub="editorial" type="button" onclick="setSubtitle('editorial')">
+          <span class="typo-sample ed">PILIH AMAN</span>
+          <span class="visual-card-label">Editorial 2026</span>
+        </button>
+        <button class="visual-card spring-tap" data-sub="karaoke" type="button" onclick="setSubtitle('karaoke')">
+          <span class="typo-sample kar">KARAOKE</span>
+          <span class="visual-card-label">Karaoke Pop</span>
+        </button>
+        <button class="visual-card spring-tap" data-sub="clean_box" type="button" onclick="setSubtitle('clean_box')">
+          <span class="typo-sample box">Clean Box</span>
+          <span class="visual-card-label">Clean Box</span>
+        </button>
+      </div>
+
+      <div class="sec-label"><span>Intensitas Motion Graphics</span></div>
+      <div class="seg-3">
+        <button class="chip-btn spring-tap" data-motion="off" type="button" onclick="setMotion('off')">Motion Off</button>
+        <button class="chip-btn spring-tap" data-motion="clean" type="button" onclick="setMotion('clean')">Motion Clean</button>
+        <button class="chip-btn spring-tap active" data-motion="dynamic" type="button" onclick="setMotion('dynamic')">Dynamic Pro</button>
+      </div>
+
+      <div class="sec-label"><span>Durasi &amp; Mode AI Lengkap</span></div>
+      <div class="seg-3" style="margin-bottom:8px">
+        <button class="chip-btn spring-tap" data-dur="short" type="button" onclick="setDuration('short')">Short 15-40s</button>
+        <button class="chip-btn spring-tap active" data-dur="standard" type="button" onclick="setDuration('standard')">Std 35-65s</button>
+        <button class="chip-btn spring-tap" data-dur="long" type="button" onclick="setDuration('long')">Long 55-90s</button>
+      </div>
+      <div class="seg-2" style="margin-bottom:14px">
+        <button class="chip-btn spring-tap" data-aimode-extra="lucu" type="button" onclick="setAiMode('lucu')">Mode Lucu</button>
+        <button class="chip-btn spring-tap" data-aimode-extra="sinematik" type="button" onclick="setAiMode('sinematik')">Mode Sinematik</button>
+      </div>
+
+      <div class="sec-label"><span>Fitur Pro &amp; Open Studio</span></div>
+      <div class="toggle-grid">
+        <button class="toggle-card spring-tap active" data-toggle="broll_enabled" type="button" onclick="toggleBool('broll_enabled')">
+          <div><div class="toggle-title">B-Roll + SFX</div><div class="toggle-sub">Pixabay + Openverse</div></div>
+          <span class="switch-pill"></span>
+        </button>
+        <button class="toggle-card spring-tap active" data-toggle="export_editable" type="button" onclick="toggleBool('export_editable')">
+          <div><div class="toggle-title">Export Open ZIP</div><div class="toggle-sub">Editable HyperFrames</div></div>
+          <span class="switch-pill"></span>
+        </button>
+        <button class="toggle-card spring-tap active" data-toggle="dead_air_cut" type="button" onclick="toggleBool('dead_air_cut')">
+          <div><div class="toggle-title">Dead-Air Cut</div><div class="toggle-sub">auto-editor 0.15s</div></div>
+          <span class="switch-pill"></span>
+        </button>
+        <button class="toggle-card spring-tap" data-toggle="auto_publish" type="button" onclick="toggleBool('auto_publish')">
+          <div><div class="toggle-title">Auto-Publish</div><div class="toggle-sub">IG / Threads / TikTok</div></div>
+          <span class="switch-pill"></span>
+        </button>
+      </div>
+
+      <button class="sheet-apply-btn spring-tap" type="button" onclick="closeActiveModal()">TERAPKAN PENGATURAN STUDIO</button>
+    </div>
+  </div>
+
+  <!-- QUICK EDIT MODAL (plan.json Override) -->
+  <div id="quickEditModal" class="sheet-backdrop" onclick="if(event.target===this) closeActiveModal()">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <div>
+          <h2 class="sheet-title" id="qeTitle">Quick Edit (plan.json)</h2>
+          <div class="sheet-sub">Override Hook, koreksi typo subtitle &amp; gaya tanpa tunggu ulang AI</div>
+        </div>
+        <button class="sheet-close spring-tap" type="button" onclick="closeActiveModal()" aria-label="Tutup">✕</button>
+      </div>
+
+      <div class="sec-label"><span>URL Video Sumber</span></div>
+      <input id="qeSourceUrl" class="field-input" style="margin-bottom:11px" placeholder="https://..." />
+
+      <div class="sec-label"><span>Teks Hook Pembuka (0:00 - 0:03)</span></div>
+      <input id="qeHookInput" class="field-input" style="margin-bottom:11px" placeholder="BOXER VS SEGITIGA? INI KATA DOKTER!" />
+
+      <div class="sec-label"><span>Koreksi Subtitle (Auto-Fix Typo)</span></div>
+      <textarea id="qeTypoInput" class="field-textarea" rows="3" style="margin-bottom:11px"
+                placeholder="BERITABEL -> BREATHABLE&#10;RENTAK -> RENTAN"></textarea>
+
+      <div class="sec-label"><span>Override Gaya &amp; Motion</span></div>
+      <div class="seg-2" style="margin-bottom:14px">
+        <button id="qeSubCycleBtn" class="chip-btn spring-tap active" type="button" onclick="cycleQeSubtitle()">Editorial 2026</button>
+        <button id="qeMotionCycleBtn" class="chip-btn spring-tap" type="button" onclick="cycleQeMotion()">Motion: Dynamic</button>
+      </div>
+
+      <button id="qeSubmitBtn" class="sheet-apply-btn spring-tap" type="button" onclick="submitQuickEdit()">
+        RE-RENDER KLIP (SKIP AI &amp; STT)
+      </button>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    const IN_TG = Boolean(tg && tg.initData && tg.initData.length > 0);
+
+    const AURA_MAP = {
+      viral:     { hex: "#f59e0b", rgb: "245, 158, 11", ink: "#070a12", label: "Mode Viral Aktif" },
+      edukasi:   { hex: "#0ea5e9", rgb: "14, 165, 233", ink: "#04121f", label: "Mode Edukasi Aktif" },
+      lucu:      { hex: "#eab308", rgb: "234, 179, 8",  ink: "#070a12", label: "Mode Lucu Aktif" },
+      podcast:   { hex: "#14b8a6", rgb: "20, 184, 166", ink: "#041a18", label: "Mode Podcast Aktif" },
+      sinematik: { hex: "#8b5cf6", rgb: "139, 92, 246", ink: "#ffffff", label: "Mode Sinematik Aktif" },
+    };
+
+    const RECIPES = {
+      podcast_viral: {
+        pipeline_mode: "multi_clip", render_engine: "hyperframes", ai_mode: "viral",
+        framing: "auto_asd", subtitle_style: "editorial", motion_level: "dynamic",
+        max_clips: 5, duration_preset: "standard", broll_enabled: true,
+        dead_air_cut: true, export_editable: true, auto_publish: false,
+      },
+      edukasi_vox: {
+        pipeline_mode: "multi_clip", render_engine: "hyperframes", ai_mode: "edukasi",
+        framing: "auto_asd", subtitle_style: "editorial", motion_level: "clean",
+        max_clips: 3, duration_preset: "standard", broll_enabled: true,
+        dead_air_cut: true, export_editable: true, auto_publish: false,
+      },
+      ugc_campaign: {
+        pipeline_mode: "both", render_engine: "auto", ai_mode: "podcast",
+        framing: "auto_asd", subtitle_style: "karaoke", motion_level: "dynamic",
+        max_clips: 1, duration_preset: "short", broll_enabled: true,
+        dead_air_cut: true, export_editable: false, auto_publish: true,
+      },
+      sinematik_reel: {
+        pipeline_mode: "clip", render_engine: "hyperframes", ai_mode: "sinematik",
+        framing: "blur_fit", subtitle_style: "clean_box", motion_level: "dynamic",
+        max_clips: 1, duration_preset: "standard", broll_enabled: true,
+        dead_air_cut: true, export_editable: true, auto_publish: false,
+      },
+    };
+
+    const ARCHETYPE_PRESETS = [
+      {
+        id: "clean_editorial_minimal", name: "Clean Editorial Minimal",
+        desc: "Skincare, fashion & brand mewah — pacing tenang 3.0s, B-Roll PiP 4:5.",
+        swatches: ["#0F172A", "#F8FAFC", "#38BDF8"],
+        apply: { ai_mode: "edukasi", render_engine: "hyperframes", framing: "auto_asd", subtitle_style: "editorial", motion_level: "clean" },
+      },
+      {
+        id: "kinetic_ugc_hybrid", name: "Kinetic UGC Hybrid",
+        desc: "Podcast viral & konten edukasi cepat — cut 2.1s, aksen kuning tegas.",
+        swatches: ["#111827", "#F3F4F6", "#FACC15"],
+        apply: { ai_mode: "viral", render_engine: "hyperframes", framing: "auto_asd", subtitle_style: "karaoke", motion_level: "dynamic" },
+      },
+      {
+        id: "documentary_calm", name: "Documentary Calm",
+        desc: "Storytelling, profil & dokumenter — lower-third halus, film grain 3%.",
+        swatches: ["#1C1917", "#FAF7F2", "#D97706"],
+        apply: { ai_mode: "sinematik", render_engine: "hyperframes", framing: "blur_fit", subtitle_style: "clean_box", motion_level: "clean" },
+      },
+      {
+        id: "product_spec_commercial", name: "Product Spec Commercial",
+        desc: "Review gadget / SPF / promo keranjang kuning — spec badge otomatis.",
+        swatches: ["#09090B", "#27272A", "#10B981"],
+        apply: { ai_mode: "edukasi", render_engine: "auto", framing: "auto_asd", subtitle_style: "editorial", motion_level: "dynamic" },
+      },
+      {
+        id: "split_screen_proof", name: "Split-Screen Proof",
+        desc: "Debat 2 pembicara atau demo before/after — layout 50:50 atas-bawah.",
+        swatches: ["#111827", "#F3F4F6", "#14B8A6"],
+        apply: { ai_mode: "podcast", render_engine: "auto", framing: "split_screen", subtitle_style: "karaoke", motion_level: "dynamic" },
+      },
+    ];
+
+    const state = {
+      activeTab: "buat",
+      activeModal: null,
+      recipe: "podcast_viral",
+      pipeline_mode: "multi_clip",
+      render_engine: "hyperframes",
+      ai_mode: "viral",
+      framing: "auto_asd",
+      subtitle_style: "editorial",
+      motion_level: "dynamic",
+      max_clips: 5,
+      duration_preset: "standard",
+      broll_enabled: true,
+      dead_air_cut: true,
+      export_editable: true,
+      auto_publish: false,
+      submitting: false,
+      qeRunId: "",
+      qeSubIdx: 0,
+      qeMotionIdx: 2,
+    };
+
+    const SUB_OPTIONS = [
+      { id: "editorial", label: "Editorial 2026" },
+      { id: "karaoke", label: "Karaoke Pop" },
+      { id: "clean_box", label: "Clean Box" },
+    ];
+    const MOTION_OPTIONS = [
+      { id: "off", label: "Motion: Off" },
+      { id: "clean", label: "Motion: Clean" },
+      { id: "dynamic", label: "Motion: Dynamic" },
+    ];
+
+    function haptic(type = "select") {
+      try {
+        if (!tg || !tg.HapticFeedback) return;
+        if (type === "select") tg.HapticFeedback.selectionChanged();
+        else if (type === "light") tg.HapticFeedback.impactOccurred("light");
+        else if (type === "medium") tg.HapticFeedback.impactOccurred("medium");
+        else if (type === "success") tg.HapticFeedback.notificationOccurred("success");
+        else if (type === "error") tg.HapticFeedback.notificationOccurred("error");
+      } catch {}
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function apiHeaders() {
+      const h = { "Content-Type": "application/json" };
+      if (tg && tg.initData) h["X-Telegram-Init-Data"] = tg.initData;
+      return h;
+    }
+
+    function applyAura() {
+      const aura = AURA_MAP[state.ai_mode] || AURA_MAP.viral;
+      const root = document.documentElement.style;
+      root.setProperty("--accent", aura.hex);
+      root.setProperty("--accent-rgb", aura.rgb);
+      root.setProperty("--accent-ink", aura.ink);
+      root.setProperty("--border-active", `rgba(${aura.rgb}, 0.58)`);
+      document.getElementById("headerSubtitle").textContent = `v3.5 Unified · ${aura.label}`;
+      syncMainButton();
+    }
+
+    function engineDisplayName(eng) {
+      if (eng === "hyperframes") return "HyperFrames Motion";
+      if (eng === "ffmpeg") return "FFmpeg Fast-Path";
+      return "Hybrid Cerdas";
+    }
+
+    function framingDisplayName(f) {
+      if (f === "split_screen") return "Split 50:50";
+      if (f === "blur_fit") return "Blur Fit";
+      return "Auto ASD";
+    }
+
+    function subtitleDisplayName(s) {
+      if (s === "karaoke") return "Karaoke Pop";
+      if (s === "clean_box") return "Clean Box";
+      return "Editorial 2026";
+    }
+
+    function motionDisplayName(m) {
+      if (m === "off") return "Off";
+      if (m === "clean") return "Clean";
+      return "Dynamic";
+    }
+
+    function renderLivePreview() {
+      const stage = document.getElementById("previewWireframe");
+      const subEl = document.getElementById("previewSubText");
+      const hookEl = document.getElementById("previewHookText");
+      const briefVal = (document.getElementById("briefInput").value || "").trim();
+      if (briefVal) {
+        const cleanWords = briefVal.replace(/[#@]\S+/g, "").trim().split(/\s+/).slice(0, 4).join(" ");
+        hookEl.textContent = (cleanWords || "BOXER vs SEGITIGA").toUpperCase();
+      } else {
+        hookEl.textContent = "BOXER vs SEGITIGA";
+      }
+
+      if (state.framing === "split_screen") {
+        stage.innerHTML = `<svg viewBox="0 0 80 110" fill="none">
+          <rect x="4" y="4" width="72" height="48" rx="6" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.22)"/>
+          <circle cx="40" cy="24" r="9" fill="#94a3b8"/><path d="M25 48c2-8 28-8 30 0" fill="#64748b"/>
+          <rect x="4" y="58" width="72" height="48" rx="6" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.22)"/>
+          <circle cx="40" cy="78" r="9" fill="#94a3b8"/><path d="M25 102c2-8 28-8 30 0" fill="#64748b"/>
+        </svg>`;
+      } else if (state.framing === "blur_fit") {
+        stage.innerHTML = `<svg viewBox="0 0 80 110" fill="none">
+          <rect x="4" y="6" width="72" height="98" rx="8" fill="rgba(255,255,255,0.04)"/>
+          <rect x="6" y="32" width="68" height="44" rx="5" fill="rgba(255,255,255,0.12)" stroke="var(--accent)" stroke-width="1.4"/>
+          <circle cx="40" cy="50" r="8" fill="#cbd5e1"/><path d="M27 72c2-7 24-7 26 0" fill="#94a3b8"/>
+        </svg>`;
+      } else {
+        stage.innerHTML = `<svg viewBox="0 0 80 110" fill="none">
+          <rect x="14" y="12" width="52" height="48" rx="8" stroke="var(--accent)" stroke-width="1.3" stroke-dasharray="4 3" opacity="0.75"/>
+          <circle cx="40" cy="36" r="14" fill="#64748b" opacity="0.72"/>
+          <path d="M16 92c3-22 45-22 48 0" fill="#475569" opacity="0.72"/>
+        </svg>`;
+      }
+
+      subEl.className = "preview-sub " + (
+        state.subtitle_style === "karaoke" ? "style-karaoke"
+        : state.subtitle_style === "clean_box" ? "style-clean"
+        : "style-editorial"
+      );
+      subEl.textContent = state.subtitle_style === "clean_box" ? "Pilih Aman" : "PILIH AMAN!";
+    }
+
+    function syncAllControls() {
+      applyAura();
+      document.getElementById("modeMultiBtn").classList.toggle("active", state.pipeline_mode === "multi_clip" || state.pipeline_mode === "clip");
+      document.getElementById("modeCampBtn").classList.toggle("active", state.pipeline_mode === "both" || state.pipeline_mode === "thread");
+      document.getElementById("engineCycleText").textContent = `Engine: ${engineDisplayName(state.render_engine)}`;
+
+      document.querySelectorAll(".aura-chip").forEach((b) => {
+        b.classList.toggle("active", b.dataset.aimode === state.ai_mode);
+      });
+      document.querySelectorAll("[data-aimode-extra]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.aimodeExtra === state.ai_mode);
+      });
+      document.querySelectorAll(".recipe-card").forEach((c) => {
+        c.classList.toggle("selected", c.dataset.recipe === state.recipe);
+      });
+      document.querySelectorAll("[data-framing]").forEach((c) => {
+        c.classList.toggle("active", c.dataset.framing === state.framing);
+      });
+      document.querySelectorAll("[data-sub]").forEach((c) => {
+        c.classList.toggle("active", c.dataset.sub === state.subtitle_style);
+      });
+      document.querySelectorAll("[data-motion]").forEach((c) => {
+        c.classList.toggle("active", c.dataset.motion === state.motion_level);
+      });
+      document.querySelectorAll("[data-dur]").forEach((c) => {
+        c.classList.toggle("active", c.dataset.dur === state.duration_preset);
+      });
+      document.querySelectorAll("[data-toggle]").forEach((c) => {
+        c.classList.toggle("active", Boolean(state[c.dataset.toggle]));
+      });
+
+      const durRange = state.duration_preset === "short" ? "15-40s" : state.duration_preset === "long" ? "55-90s" : "35-65s";
+      const estMin = (state.render_engine === "ffmpeg" ? 1.0 : 1.6) + state.max_clips * 0.22;
+      document.getElementById("coreSummaryText").textContent = `${state.max_clips} Klip · ${durRange} · ~${estMin.toFixed(1)} mnt`;
+
+      document.getElementById("drawerSummaryText").textContent =
+        `${framingDisplayName(state.framing)} · ${subtitleDisplayName(state.subtitle_style)} · ${motionDisplayName(state.motion_level)}${state.export_editable ? " · Open ZIP" : ""}`;
+
+      renderLivePreview();
+      syncMainButton();
+    }
+
+    function syncMainButton() {
+      const aura = AURA_MAP[state.ai_mode] || AURA_MAP.viral;
+      const modeWord = state.pipeline_mode === "both" ? "CAMPAIGN" : state.pipeline_mode === "thread" ? "THREAD" : `${state.max_clips} KLIP`;
+      const label = state.submitting ? "MENGIRIM KE CLOUD RUNNER..." : `MULAI GENERATE (${modeWord})`;
+      const subLabel = `${state.render_engine === "hyperframes" ? "HyperFrames" : state.render_engine === "ffmpeg" ? "FFmpeg Fast" : "Hybrid"} · ${motionDisplayName(state.motion_level)}${state.export_editable ? " · Open ZIP" : ""}`;
+
+      document.getElementById("webCtaTitle").textContent = label;
+      document.getElementById("webCtaSub").textContent = subLabel;
+
+      if (IN_TG && tg.MainButton) {
+        if (state.activeTab === "buat" && !state.activeModal) {
+          tg.MainButton.setParams({
+            text: label,
+            color: aura.hex,
+            text_color: aura.ink,
+            is_active: !state.submitting,
+            is_visible: true,
+          });
+          if (state.submitting) tg.MainButton.showProgress(false);
+          else tg.MainButton.hideProgress();
+        } else {
+          tg.MainButton.hide();
+        }
+      }
+    }
+
+    function switchTab(tabName, idx) {
+      haptic("select");
+      state.activeTab = tabName;
+      document.getElementById("tabPillBg").style.transform = `translateX(${idx * 100}%)`;
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+      if (tabName === "hasil") loadRuns(false);
+      if (tabName === "setup") refreshHealth(false);
+      syncMainButton();
+    }
+
+    function setPipelineMode(mode) {
+      haptic("select");
+      state.pipeline_mode = mode;
+      state.recipe = "";
+      if (mode === "multi_clip" && state.max_clips < 2) state.max_clips = 3;
+      if (mode === "both") state.max_clips = 1;
+      syncAllControls();
+    }
+
+    function cycleEngine() {
+      haptic("select");
+      const order = ["hyperframes", "auto", "ffmpeg"];
+      state.render_engine = order[(order.indexOf(state.render_engine) + 1) % order.length];
+      state.recipe = "";
+      syncAllControls();
+    }
+
+    function setAiMode(mode) {
+      haptic("select");
+      state.ai_mode = mode;
+      syncAllControls();
+    }
+
+    function stepClips(delta) {
+      haptic("select");
+      state.max_clips = Math.max(1, Math.min(5, state.max_clips + delta));
+      if (state.max_clips > 1 && state.pipeline_mode === "clip") state.pipeline_mode = "multi_clip";
+      syncAllControls();
+    }
+
+    function setFraming(f) { haptic("select"); state.framing = f; state.recipe = ""; syncAllControls(); }
+    function setSubtitle(s) { haptic("select"); state.subtitle_style = s; state.recipe = ""; syncAllControls(); }
+    function setMotion(m) { haptic("select"); state.motion_level = m; state.recipe = ""; syncAllControls(); }
+    function setDuration(d) { haptic("select"); state.duration_preset = d; state.recipe = ""; syncAllControls(); }
+    function toggleBool(k) { haptic("select"); state[k] = !state[k]; state.recipe = ""; syncAllControls(); }
+
+    function applyRecipe(key) {
+      const r = RECIPES[key];
+      if (!r) return;
+      haptic("light");
+      Object.assign(state, r);
+      state.recipe = key;
+      syncAllControls();
+      showToast(`Resep diterapkan: ${key.replace("_", " ").toUpperCase()}`);
+    }
+
+    function openDrawer(id) {
+      haptic("light");
+      state.activeModal = id;
+      document.getElementById(id).classList.add("open");
+      if (IN_TG && tg.BackButton) tg.BackButton.show();
+      syncMainButton();
+    }
+
+    function closeActiveModal() {
+      if (!state.activeModal) return;
+      haptic("select");
+      document.getElementById(state.activeModal).classList.remove("open");
+      state.activeModal = null;
+      if (IN_TG && tg.BackButton) tg.BackButton.hide();
+      syncMainButton();
+    }
+
+    function detectPlatform(url) {
+      const badge = document.getElementById("platformBadge");
+      const u = (url || "").toLowerCase();
+      let label = "";
+      if (u.includes("youtube.com") || u.includes("youtu.be")) label = "YouTube";
+      else if (u.includes("drive.google.com")) label = "Google Drive";
+      else if (u.includes("docs.google.com")) label = "Google Docs";
+      else if (u.includes("tiktok.com")) label = "TikTok";
+      else if (u.includes("instagram.com")) label = "IG Reels";
+      else if (u.includes("facebook.com") || u.includes("fb.watch")) label = "Facebook";
+      else if (u.includes("x.com") || u.includes("twitter.com")) label = "X / Twitter";
+      else if (/\.mp4|\.mov|\.mkv|\.webm/i.test(u)) label = "Direct MP4";
+      badge.textContent = label;
+      badge.classList.toggle("show", Boolean(label));
+    }
+
+    async function pasteFromClipboard() {
+      haptic("light");
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          document.getElementById("sourceUrlInput").value = txt.trim();
+          detectPlatform(txt.trim());
+          showToast("Link berhasil ditempel");
+        }
+      } catch {
+        showToast("Tempel manual ke kolom link");
+      }
+    }
+
+    async function submitGenerate() {
+      if (state.submitting) return;
+      const sourceUrl = (document.getElementById("sourceUrlInput").value || "").trim();
+      const briefText = (document.getElementById("briefInput").value || "").trim();
+      if (!sourceUrl) {
+        haptic("error");
+        showToast("Masukkan link Drive / Docs / YouTube / TikTok / MP4 dulu");
+        document.getElementById("sourceUrlInput").focus();
+        return;
+      }
+
+      state.submitting = true;
+      haptic("medium");
+      syncMainButton();
+
+      try {
+        localStorage.setItem("clipcloud_last_url", sourceUrl);
+        localStorage.setItem("clipcloud_last_brief", briefText);
+      } catch {}
+
+      try {
+        const resp = await fetch("/api/generate", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            source_url: sourceUrl,
+            brief_text: briefText,
+            mode: state.pipeline_mode,
+            ai_mode: state.ai_mode,
+            render_engine: state.render_engine,
+            framing: state.framing,
+            subtitle_style: state.subtitle_style,
+            motion_level: state.motion_level,
+            max_clips: state.max_clips,
+            duration_preset: state.duration_preset,
+            broll_enabled: state.broll_enabled,
+            dead_air_cut: state.dead_air_cut,
+            export_editable: state.export_editable,
+            auto_publish: state.auto_publish,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        haptic("success");
+        showToast("🚀 Job dikirim ke Cloud Runner! Cek progress di chat & Tab Hasil");
+        switchTab("hasil", 2);
+      } catch (err) {
+        haptic("error");
+        showToast(`Gagal kirim job: ${err.message}`);
+      } finally {
+        state.submitting = false;
+        syncMainButton();
+      }
+    }
+
+    async function refreshHealth(showFeedback = false) {
+      try {
+        const resp = await fetch("/api/health", { headers: apiHeaders() });
+        const data = await resp.json();
+        const pill = document.getElementById("healthPill");
+        const txt = document.getElementById("healthText");
+        if (resp.ok && data.ok) {
+          txt.textContent = `API ${data.score || "3/3"} OK`;
+          pill.classList.toggle("warn", !data.all_ready);
+          renderSetupChecklist(data.checks || []);
+          if (showFeedback) { haptic("success"); showToast("Bridge & GitHub Actions siap"); }
+        } else {
+          txt.textContent = "Auth Needed";
+          pill.classList.add("warn");
+          renderSetupChecklist([
+            { name: "Telegram Mini App Auth", ok: false, detail: "Buka lewat tombol Open di chat bot Telegram" },
+          ]);
+        }
+      } catch {
+        document.getElementById("healthText").textContent = "Offline";
+        document.getElementById("healthPill").classList.add("warn");
+      }
+    }
+
+    function renderSetupChecklist(checks) {
+      const box = document.getElementById("setupChecklist");
+      if (!checks.length) return;
+      box.innerHTML = checks.map((c) => `
+        <div class="setup-row">
+          <div>
+            <div style="font-weight:700">${escapeHtml(c.name)}</div>
+            <div style="font-size:11px;color:var(--text-secondary)">${escapeHtml(c.detail || "")}</div>
+          </div>
+          <span class="qa-badge ${c.ok ? "" : "warn"}">${c.ok ? "AKTIF" : "CEK"}</span>
+        </div>
+      `).join("");
+    }
+
+    function renderPresetsTab() {
+      const box = document.getElementById("presetList");
+      box.innerHTML = ARCHETYPE_PRESETS.map((p) => `
+        <div class="card preset-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div style="font-weight:800;font-size:13.5px">${escapeHtml(p.name)}</div>
+            <div class="swatch-row">
+              ${p.swatches.map((hex) => `<span class="swatch" style="background:${hex}"></span>`).join("")}
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(p.desc)}</div>
+          <button class="act-btn primary spring-tap" type="button" onclick="applyArchetype('${p.id}')">Gunakan Preset Ini</button>
+        </div>
+      `).join("");
+    }
+
+    function applyArchetype(id) {
+      const p = ARCHETYPE_PRESETS.find((x) => x.id === id);
+      if (!p) return;
+      haptic("light");
+      Object.assign(state, p.apply);
+      state.recipe = "";
+      syncAllControls();
+      switchTab("buat", 0);
+      showToast(`Preset ${p.name} diterapkan`);
+    }
+
+    async function loadRuns(manual = false) {
+      const box = document.getElementById("runsContainer");
+      box.innerHTML = `<div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div>`;
+      if (manual) haptic("light");
+      try {
+        const resp = await fetch("/api/runs", { headers: apiHeaders() });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">
+            ${escapeHtml(data.error || "Buka Mini App melalui tombol Open di Telegram Bot untuk menyinkronkan riwayat.")}
+          </div>`;
+          return;
+        }
+        const runs = data.runs || [];
+        if (!runs.length) {
+          box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">Belum ada riwayat render. Mulai dari Tab Buat!</div>`;
+          return;
+        }
+        box.innerHTML = runs.map((r) => {
+          const isRunning = r.status === "queued" || r.status === "in_progress";
+          const isOk = r.status === "completed" && r.conclusion === "success";
+          const badgeHtml = isOk
+            ? `<span class="qa-badge">-14 LUFS OK</span><span class="qa-badge">Safe Zone OK</span><span class="qa-badge info">Artifact Siap</span>`
+            : isRunning
+              ? `<span class="qa-badge warn">⏳ ${escapeHtml(r.status.toUpperCase())}</span><span class="qa-badge info">${escapeHtml(r.source)}</span>`
+              : `<span class="qa-badge err">${escapeHtml((r.conclusion || r.status).toUpperCase())}</span>`;
+
+          return `
+            <div class="card">
+              <div class="run-head">
+                <div>
+                  <div class="run-title">run_${escapeHtml(String(r.run_number))} · ${escapeHtml(r.title)}</div>
+                  <div class="run-sub">Dipicu dari: ${escapeHtml(r.source)} · ${escapeHtml(r.time_label)}</div>
+                </div>
+              </div>
+              <div class="badge-row">${badgeHtml}</div>
+              <div class="run-actions">
+                <a class="act-btn ${isOk ? "primary" : ""} spring-tap" href="${escapeAttr(r.html_url)}" target="_blank" rel="noopener">Log &amp; Artifact</a>
+                ${isRunning
+                  ? `<button class="act-btn danger spring-tap" type="button" onclick="cancelRun('${r.id}')">Batalkan Run</button>`
+                  : `<button class="act-btn spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Quick Edit</button>`}
+                <button class="act-btn full spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Buka Quick Edit Hook &amp; Caption</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        box.innerHTML = `<div class="card" style="color:#fca5a5">Gagal memuat riwayat: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function cancelRun(runId) {
+      haptic("medium");
+      try {
+        const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+          method: "POST",
+          headers: apiHeaders(),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        haptic("success");
+        showToast("Run dibatalkan");
+        loadRuns(false);
+      } catch (err) {
+        haptic("error");
+        showToast(`Gagal batal: ${err.message}`);
+      }
+    }
+
+    function openQuickEdit(runNumber, title) {
+      state.qeRunId = String(runNumber);
+      document.getElementById("qeTitle").textContent = `Quick Edit (run_${runNumber} · plan.json)`;
+      try {
+        const lastUrl = localStorage.getItem("clipcloud_last_url") || document.getElementById("sourceUrlInput").value || "";
+        document.getElementById("qeSourceUrl").value = lastUrl;
+      } catch {}
+      syncQeButtons();
+      openDrawer("quickEditModal");
+    }
+
+    function cycleQeSubtitle() {
+      haptic("select");
+      state.qeSubIdx = (state.qeSubIdx + 1) % SUB_OPTIONS.length;
+      syncQeButtons();
+    }
+
+    function cycleQeMotion() {
+      haptic("select");
+      state.qeMotionIdx = (state.qeMotionIdx + 1) % MOTION_OPTIONS.length;
+      syncQeButtons();
+    }
+
+    function syncQeButtons() {
+      document.getElementById("qeSubCycleBtn").textContent = SUB_OPTIONS[state.qeSubIdx].label;
+      document.getElementById("qeMotionCycleBtn").textContent = MOTION_OPTIONS[state.qeMotionIdx].label;
+    }
+
+    async function submitQuickEdit() {
+      const sourceUrl = (document.getElementById("qeSourceUrl").value || "").trim();
+      if (!sourceUrl) {
+        haptic("error");
+        showToast("Isi URL video sumber untuk re-render cepat");
+        return;
+      }
+      const btn = document.getElementById("qeSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "MENGIRIM RE-RENDER...";
+      haptic("medium");
+      try {
+        const resp = await fetch("/api/rerender", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            run_id: state.qeRunId,
+            source_url: sourceUrl,
+            override_hook: (document.getElementById("qeHookInput").value || "").trim(),
+            typo_fixes: (document.getElementById("qeTypoInput").value || "").trim(),
+            subtitle_style: SUB_OPTIONS[state.qeSubIdx].id,
+            motion_level: MOTION_OPTIONS[state.qeMotionIdx].id,
+            render_engine: state.render_engine,
+            framing: state.framing,
+            export_editable: state.export_editable,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        haptic("success");
+        closeActiveModal();
+        showToast("⚡ Re-Render Quick Edit dikirim ke GitHub Actions!");
+        loadRuns(false);
+      } catch (err) {
+        haptic("error");
+        showToast(`Gagal Quick Edit: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "RE-RENDER KLIP (SKIP AI & STT)";
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+    function escapeAttr(s) { return escapeHtml(s).replace(/'/g, ""); }
+
+    // Wire events & Telegram SDK lifecycle
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.addEventListener("click", () => switchTab(b.dataset.tab, Number(b.dataset.idx)));
+    });
+    document.querySelectorAll(".recipe-card").forEach((c) => {
+      c.addEventListener("click", () => applyRecipe(c.dataset.recipe));
+    });
+    document.getElementById("sourceUrlInput").addEventListener("input", (e) => detectPlatform(e.target.value));
+    document.getElementById("briefInput").addEventListener("input", renderLivePreview);
+
+    if (tg) {
+      try {
+        tg.ready();
+        tg.expand();
+        tg.setHeaderColor("#070a12");
+        tg.setBackgroundColor("#070a12");
+        if (IN_TG) {
+          document.body.classList.add("in-tg");
+          tg.MainButton.onClick(submitGenerate);
+          tg.BackButton.onClick(closeActiveModal);
+        }
+      } catch {}
+    }
+
+    renderPresetsTab();
+    syncAllControls();
+    refreshHealth(false);
+  </script>
+</body>
+</html>

@@ -2,3 +2,8 @@ name = "media-batch-studio-bridge"
 main = "index.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
