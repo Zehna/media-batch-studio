@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 
 from plugins.publishers.registry import dispatch_publish_webhook
-from src.director import direct_video_cues, transcribe_words
+from src.director import direct_multi_clips, direct_video_cues, transcribe_words
 from src.editor.broll_fetcher import fetch_and_prepare_broll
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.hyperframes_builder import render_clip_dual_engine
@@ -23,13 +23,14 @@ from src.editor.smart_crop import (
     detect_scene_cuts,
     smart_reframe_video,
 )
-from src.models import BRollCue, SfxCue, ZoomCue
+from src.models import BRollCue, DirectorCueSheet, JobSpec, SfxCue, ZoomCue
 from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES, get_archetype, get_font_pairing, get_palette
 from src.stt_router import transcribe_audio_smart
 from src.unified_loader import unified_load_assets
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
 from src.publishers.notifier import (
     ProgressTracker,
+    send_telegram_document,
     send_telegram_message,
     send_telegram_video_fallback,
 )
@@ -154,16 +155,18 @@ def run_pipeline(
             workdir=workdir,
             extra_text=brief_text,
             staging_asset=os.getenv("STAGING_ASSET", ""),
+            cookies_path=os.getenv("YT_COOKIES_PATH") or None,
         )
 
         # 3. Layer 1: Campaign Rule Extractor
         cur_stage, cur_pct = 2, 38
         tracker.update(cur_stage, cur_pct, detail="Membaca ketentuan brief...", eta_hint="~1.5 menit")
+        req_mode = "clip" if mode == "multi_clip" else mode
         rules = parse_campaign_rules(
             brief_docs=assets.brief_docs,
             telegram_brief=brief_text,
             logo_files=assets.logos,
-            requested_mode=mode,
+            requested_mode=req_mode,
             available_luts=available_luts,
         )
         if rules.mode not in {"clip", "thread", "both"}:
@@ -202,234 +205,260 @@ def run_pipeline(
                 "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
             )
 
-        # 4. Clip Mode
+        # 4. Clip Mode (1..N clips supporting Telegram v3.0 knobs)
         if rules.mode in {"clip", "both"} and main_video is not None:
             info = probe_media(main_video)
             cur_stage, cur_pct = 3, 55
             tracker.update(cur_stage, cur_pct, detail="AI Director menyusun cue sheet...", eta_hint="~1 menit")
-            # Avoid full-VOD pixel decode on multi-hour recordings; smart_crop inspects cut_segment after trim.
             if info.duration <= 240.0:
                 scene_frames = detect_scene_cuts(main_video, threshold=27.0)
                 scene_times = [round(f / max(1.0, info.fps or 30.0), 2) for f in scene_frames]
             else:
                 scene_times = []
-            cue_sheet = direct_video_cues(
-                words, max(1.0, info.duration), rules, scene_times=scene_times
-            )
-            logger.info(
-                "DirectorCueSheet ready: arch=%s pal=%s font=%s window=%.2f-%.2fs lut=%s",
-                cue_sheet.archetype,
-                cue_sheet.palette_name,
-                cue_sheet.font_pairing,
-                cue_sheet.start_sec,
-                cue_sheet.end_sec,
-                cue_sheet.color_lut,
-            )
 
-            stage_dir = workdir / "stage"
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            raw_segment = stage_dir / "01_segment.mp4"
-            cut_segment = stage_dir / "02_silence_cut.mp4"
-            reframed_segment = stage_dir / "03_reframed.mp4"
-            ass_path = stage_dir / "04_captions.ass"
-            final_mp4 = stage_dir / f"{cue_sheet.clip_id}_final.mp4"
+            raw_max_clips = os.getenv("MAX_CLIPS", "1").strip()
+            max_clips = max(1, min(10, int(raw_max_clips))) if raw_max_clips.isdigit() else 1
+            if mode == "multi_clip" and max_clips == 1:
+                max_clips = 3
 
-            # Trim raw segment first (word-snapped)
-            seg_dur = max(1.5, cue_sheet.end_sec - cue_sheet.start_sec)
-            run_ffmpeg(
-                [
-                    "-ss",
-                    f"{cue_sheet.start_sec:.3f}",
-                    "-i",
-                    str(main_video),
-                    "-t",
-                    f"{seg_dur:.3f}",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "16",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    str(raw_segment),
-                ]
-            )
-
-            # Remove dead air & remap cues onto cut timeline
-            cur_stage, cur_pct = 3, 62
-            tracker.update(cur_stage, cur_pct, detail="Memotong jeda hening...", eta_hint="~50 detik")
-            cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
-            remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(
-                cue_sheet, cut_res.kept_intervals
-            )
-
-            # Re-transcribe final cut dialogue for millisecond-accurate kinetic captions
-            cut_info = probe_media(cut_segment)
-            cut_words = (
-                transcribe_audio_smart(
-                    cut_segment,
-                    total_duration=cut_info.duration,
-                    workdir=stage_dir,
-                    prefer_local_precision=True,
-                )
-                if cut_info.has_audio
-                else []
-            )
-
-            # Smart 9:16 active speaker framing + snap-cuts + punch-in zoom
-            cur_stage, cur_pct = 4, 72
-            tracker.update(cur_stage, cur_pct, detail="Active speaker framing & B-roll...", eta_hint="~35 detik")
-            crop_res = smart_reframe_video(
-                cut_segment,
-                reframed_segment,
-                framing_mode=cue_sheet.framing_mode,
-                zoom_cues=remapped_zooms,
-                scene_threshold=27.0,
-            )
-
-            # Fetch portrait B-Roll
-            brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0)
-
-            archetype = get_archetype(cue_sheet.archetype)
-            palette = get_palette(cue_sheet.palette_name)
-            pairing = get_font_pairing(cue_sheet.font_pairing)
-            active_accent = rules.accent_color_hex.strip() or palette.accent_10
-
-            # Anti-Double-Subtitle check + Clean Editorial ASS Captions
-            has_burned_caps = detect_burned_captions(reframed_segment)
-            final_ass_path: Path | None = None
-            if not has_burned_caps and cut_words:
-                final_ass_path = generate_kinetic_ass(
-                    cut_words,
-                    ass_path,
-                    keywords_highlight=cue_sheet.caption_keywords_highlight,
-                    accent_hex=active_accent,
-                    font_name=pairing.ass_font_name,
-                    font_size=archetype.subtitle_font_size,
-                    text_case=archetype.subtitle_case,
-                    split_screen=crop_res.used_split_screen,
-                )
-            elif has_burned_caps:
-                logger.info("Burned captions detected in source footage; skipping duplicate ASS overlay")
-
-            logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
-            bgm_path = assets.bgm_files[0] if assets.bgm_files else None
-
-            cur_stage, cur_pct = 5, 84
-            tracker.update(cur_stage, cur_pct, detail="Render 60-30-10, Hook, Captions & -14 LUFS...", eta_hint="~20 detik")
+            valid_frames = {"auto_asd", "auto_face", "split_screen", "blur_fit", "center_crop", "original"}
+            req_frame = os.getenv("FRAMING_MODE", "auto_asd").strip()
+            framing_mode = req_frame if req_frame in valid_frames else "auto_asd"
+            req_engine = os.getenv("RENDER_ENGINE", "auto").strip()
+            render_engine = req_engine if req_engine in {"auto", "ffmpeg", "hyperframes"} else "auto"
             export_editable = os.getenv("EXPORT_EDITABLE", "").strip().lower() in {"1", "true", "yes"}
-            cue_sheet.render_engine = os.getenv("RENDER_ENGINE", "auto") if os.getenv("RENDER_ENGINE") in {"auto", "ffmpeg", "hyperframes"} else "auto"
-            final_mp4, used_engine, editable_zip = render_clip_dual_engine(
-                reframed_video=reframed_segment,
-                ass_path=final_ass_path,
-                cue_sheet=cue_sheet,
-                words=cut_words,
-                assets_dir=assets_dir,
-                workdir=stage_dir,
-                output_mp4=final_mp4,
-                brolls=brolls,
-                logo_path=logo_path,
-                bgm_path=bgm_path,
-                accent_hex=active_accent,
-                sfx_cues=remapped_sfx,
-                split_screen=crop_res.used_split_screen,
-                pipeline_mode=rules.mode,
-                export_editable=export_editable,
-            )
-            results["used_engine"] = used_engine
-            if editable_zip and editable_zip.exists() and output_dir is not None:
-                output_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(editable_zip, output_dir / editable_zip.name)
 
-            cur_stage, cur_pct = 6, 94
-            tracker.update(cur_stage, cur_pct, detail="Pre-Flight Validator & kirim hasil...", eta_hint="Hampir selesai")
-            report = validate_clip(
-                final_mp4,
-                cue_sheet.caption_draft,
-                rules,
-                cue_sheet=cue_sheet,
-                check_loudness=True,
-            )
-            results["clip_report"] = report.model_dump()
+            if max_clips > 1:
+                job_spec = JobSpec(
+                    source_url=drive_url,
+                    brief_text=brief_text,
+                    pipeline_mode=mode,
+                    render_engine=render_engine,
+                    framing=framing_mode,
+                    max_clips=max_clips,
+                    export_editable=export_editable,
+                )
+                cue_sheets: list[DirectorCueSheet] = direct_multi_clips(words, max(1.0, info.duration), rules, job_spec)
+            else:
+                single_cue = direct_video_cues(words, max(1.0, info.duration), rules, scene_times=scene_times)
+                if req_frame in valid_frames:
+                    single_cue.framing_mode = framing_mode
+                cue_sheets = [single_cue]
 
-            if output_dir is not None:
-                output_dir.mkdir(parents=True, exist_ok=True)
-                dest = output_dir / final_mp4.name
-                shutil.copy2(final_mp4, dest)
-                results["output_mp4"] = str(dest)
+            for clip_idx, cue_sheet in enumerate(cue_sheets):
+                logger.info(
+                    "DirectorCueSheet [%d/%d] ready: arch=%s pal=%s font=%s window=%.2f-%.2fs lut=%s",
+                    clip_idx + 1,
+                    len(cue_sheets),
+                    cue_sheet.archetype,
+                    cue_sheet.palette_name,
+                    cue_sheet.font_pairing,
+                    cue_sheet.start_sec,
+                    cue_sheet.end_sec,
+                    cue_sheet.color_lut,
+                )
 
-            if not report.passed:
-                logger.warning("Pre-Flight clip validation flagged errors: %s", "; ".join(report.errors))
-                results["errors"].extend(report.errors)
-                if not dry_run and chat_id:
-                    send_telegram_video_fallback(
-                        chat_id,
-                        final_mp4,
-                        f"⚠️ Pre-Flight Validator menahan auto-post:\n- "
-                        + "\n- ".join(report.errors)
-                        + f"\n\nDraft caption:\n{cue_sheet.caption_draft}",
+                stage_dir = workdir / f"stage_{clip_idx:02d}"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                raw_segment = stage_dir / "01_segment.mp4"
+                cut_segment = stage_dir / "02_silence_cut.mp4"
+                reframed_segment = stage_dir / "03_reframed.mp4"
+                ass_path = stage_dir / "04_captions.ass"
+                final_mp4 = stage_dir / f"{cue_sheet.clip_id}_final.mp4"
+
+                seg_dur = max(1.5, cue_sheet.end_sec - cue_sheet.start_sec)
+                run_ffmpeg(
+                    [
+                        "-ss",
+                        f"{cue_sheet.start_sec:.3f}",
+                        "-i",
+                        str(main_video),
+                        "-t",
+                        f"{seg_dur:.3f}",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "16",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        str(raw_segment),
+                    ]
+                )
+
+                cur_stage, cur_pct = 3, 62
+                tracker.update(cur_stage, cur_pct, detail=f"Dead-air cut klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~50 detik")
+                cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
+                remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, cut_res.kept_intervals)
+
+                cut_info = probe_media(cut_segment)
+                cut_words = (
+                    transcribe_audio_smart(
+                        cut_segment,
+                        total_duration=cut_info.duration,
+                        workdir=stage_dir,
+                        prefer_local_precision=True,
                     )
-            elif not dry_run:
-                dispatch_publish_webhook(final_mp4, cue_sheet.caption_draft, report.model_dump())
-                links: list[str] = []
-                if "ig_reels" in rules.platform_targets and is_ig_configured():
-                    try:
-                        ig_url = publish_ig_reel(final_mp4, cue_sheet.caption_draft)
-                        results["published"]["ig_reels"] = ig_url
-                        links.append(f"IG Reels: {ig_url}")
-                    except Exception as exc:
-                        results["errors"].append(f"IG Reels failed ({type(exc).__name__})")
-                        send_telegram_video_fallback(
-                            chat_id, final_mp4, f"IG Reels fallback:\n\n{cue_sheet.caption_draft}"
+                    if cut_info.has_audio
+                    else []
+                )
+
+                cur_stage, cur_pct = 4, 72
+                tracker.update(cur_stage, cur_pct, detail=f"Smart crop & B-roll klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~35 detik")
+                crop_res = smart_reframe_video(
+                    cut_segment,
+                    reframed_segment,
+                    framing_mode=cue_sheet.framing_mode,
+                    zoom_cues=remapped_zooms,
+                    scene_threshold=27.0,
+                )
+
+                brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0)
+                archetype = get_archetype(cue_sheet.archetype)
+                palette = get_palette(cue_sheet.palette_name)
+                pairing = get_font_pairing(cue_sheet.font_pairing)
+                active_accent = rules.accent_color_hex.strip() or palette.accent_10
+
+                has_burned_caps = detect_burned_captions(reframed_segment)
+                final_ass_path: Path | None = None
+                if not has_burned_caps and cut_words:
+                    final_ass_path = generate_kinetic_ass(
+                        cut_words,
+                        ass_path,
+                        keywords_highlight=cue_sheet.caption_keywords_highlight,
+                        accent_hex=active_accent,
+                        font_name=pairing.ass_font_name,
+                        font_size=archetype.subtitle_font_size,
+                        text_case=archetype.subtitle_case,
+                        split_screen=crop_res.used_split_screen,
+                    )
+                elif has_burned_caps:
+                    logger.info("Burned captions detected in source footage; skipping duplicate ASS overlay")
+
+                logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
+                bgm_path = assets.bgm_files[0] if assets.bgm_files else None
+
+                cur_stage, cur_pct = 5, 84
+                tracker.update(cur_stage, cur_pct, detail=f"Render klip {clip_idx + 1}/{len(cue_sheets)} ({render_engine})...", eta_hint="~20 detik")
+                cue_sheet.render_engine = render_engine
+                final_mp4, used_engine, editable_zip = render_clip_dual_engine(
+                    reframed_video=reframed_segment,
+                    ass_path=final_ass_path,
+                    cue_sheet=cue_sheet,
+                    words=cut_words,
+                    assets_dir=assets_dir,
+                    workdir=stage_dir,
+                    output_mp4=final_mp4,
+                    brolls=brolls,
+                    logo_path=logo_path,
+                    bgm_path=bgm_path,
+                    accent_hex=active_accent,
+                    sfx_cues=remapped_sfx,
+                    split_screen=crop_res.used_split_screen,
+                    pipeline_mode=rules.mode,
+                    export_editable=export_editable,
+                )
+                results["used_engine"] = used_engine
+                if editable_zip and editable_zip.exists():
+                    if output_dir is not None:
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(editable_zip, output_dir / editable_zip.name)
+                    if not dry_run and chat_id:
+                        send_telegram_document(
+                            chat_id,
+                            editable_zip,
+                            f"📦 Open Studio Project ({cue_sheet.clip_id}) — ekstrak & jalankan: npx hyperframes preview",
                         )
 
-                if "threads" in rules.platform_targets and rules.mode == "clip" and is_threads_configured():
-                    try:
-                        th_url = publish_threads_video(final_mp4, cue_sheet.caption_draft)
-                        results["published"]["threads_video"] = th_url
-                        links.append(f"Threads Video: {th_url}")
-                    except Exception as exc:
-                        results["errors"].append(f"Threads video failed ({type(exc).__name__})")
+                cur_stage, cur_pct = 6, 94
+                tracker.update(cur_stage, cur_pct, detail=f"Validasi & kirim klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="Hampir selesai")
+                report = validate_clip(
+                    final_mp4,
+                    cue_sheet.caption_draft,
+                    rules,
+                    cue_sheet=cue_sheet,
+                    check_loudness=True,
+                )
+                results["clip_report"] = report.model_dump()
 
-                tiktok_sent = False
-                if "tiktok" in rules.platform_targets:
-                    if is_tiktok_configured():
-                        tt_res = publish_tiktok_video(final_mp4, cue_sheet.caption_draft, workdir)
-                        if tt_res.published and tt_res.url:
-                            results["published"]["tiktok"] = tt_res.url
-                            links.append(f"TikTok: {tt_res.url}")
-                            tiktok_sent = True
+                if output_dir is not None:
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    dest = output_dir / final_mp4.name
+                    shutil.copy2(final_mp4, dest)
+                    results["output_mp4"] = str(dest)
+
+                if not report.passed:
+                    logger.warning("Pre-Flight clip validation flagged errors: %s", "; ".join(report.errors))
+                    results["errors"].extend(report.errors)
+                    if not dry_run and chat_id:
+                        send_telegram_video_fallback(
+                            chat_id,
+                            final_mp4,
+                            f"⚠️ Pre-Flight Validator menahan auto-post ({cue_sheet.clip_id}):\n- "
+                            + "\n- ".join(report.errors)
+                            + f"\n\nDraft caption:\n{cue_sheet.caption_draft}",
+                        )
+                elif not dry_run:
+                    dispatch_publish_webhook(final_mp4, cue_sheet.caption_draft, report.model_dump())
+                    links: list[str] = []
+                    if "ig_reels" in rules.platform_targets and is_ig_configured():
+                        try:
+                            ig_url = publish_ig_reel(final_mp4, cue_sheet.caption_draft)
+                            results["published"]["ig_reels"] = ig_url
+                            links.append(f"IG Reels: {ig_url}")
+                        except Exception as exc:
+                            results["errors"].append(f"IG Reels failed ({type(exc).__name__})")
+                            send_telegram_video_fallback(
+                                chat_id, final_mp4, f"IG Reels fallback ({cue_sheet.clip_id}):\n\n{cue_sheet.caption_draft}"
+                            )
+
+                    if "threads" in rules.platform_targets and rules.mode == "clip" and is_threads_configured():
+                        try:
+                            th_url = publish_threads_video(final_mp4, cue_sheet.caption_draft)
+                            results["published"]["threads_video"] = th_url
+                            links.append(f"Threads Video: {th_url}")
+                        except Exception as exc:
+                            results["errors"].append(f"Threads video failed ({type(exc).__name__})")
+
+                    tiktok_sent = False
+                    if "tiktok" in rules.platform_targets:
+                        if is_tiktok_configured():
+                            tt_res = publish_tiktok_video(final_mp4, cue_sheet.caption_draft, workdir)
+                            if tt_res.published and tt_res.url:
+                                results["published"]["tiktok"] = tt_res.url
+                                links.append(f"TikTok: {tt_res.url}")
+                                tiktok_sent = True
+                            else:
+                                send_telegram_video_fallback(
+                                    chat_id,
+                                    final_mp4,
+                                    f"TikTok Fallback ({cue_sheet.clip_id} / {tt_res.fallback_reason}):\n\n{cue_sheet.caption_draft}",
+                                )
+                                tiktok_sent = True
                         else:
                             send_telegram_video_fallback(
                                 chat_id,
                                 final_mp4,
-                                f"TikTok Fallback ({tt_res.fallback_reason}):\n\n{cue_sheet.caption_draft}",
+                                f"MP4 9:16 siap-post ({cue_sheet.clip_id}):\n\n{cue_sheet.caption_draft}",
                             )
                             tiktok_sent = True
-                    else:
+
+                    if not links and not tiktok_sent and chat_id:
                         send_telegram_video_fallback(
                             chat_id,
                             final_mp4,
-                            f"MP4 9:16 siap-post (TikTok cookies tidak diset):\n\n{cue_sheet.caption_draft}",
+                            f"Video 9:16 siap-post ({cue_sheet.clip_id}):\n\n{cue_sheet.caption_draft}",
                         )
-                        tiktok_sent = True
-
-                if not links and not tiktok_sent and chat_id:
-                    send_telegram_video_fallback(
-                        chat_id,
-                        final_mp4,
-                        f"Video 9:16 siap-post:\n\n{cue_sheet.caption_draft}",
-                    )
-                elif links and chat_id:
-                    send_telegram_message(
-                        chat_id,
-                        "✅ Clip selesai & dipublikasikan:\n" + "\n".join(links),
-                    )
+                    elif links and chat_id:
+                        send_telegram_message(
+                            chat_id,
+                            f"✅ Clip {cue_sheet.clip_id} selesai & dipublikasikan:\n" + "\n".join(links),
+                        )
 
         # 5. Thread Mode
         if rules.mode in {"thread", "both"}:

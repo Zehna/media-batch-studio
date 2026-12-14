@@ -537,6 +537,53 @@ def test_unified_loader_and_stt_fallback(tmp_path: Path, monkeypatch) -> None:
     assert len(loaded.videos) == 1
     assert len(loaded.brief_docs) == 1
 
+    # Verify tgfile:// Telegram upload resolution
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:DUMMY_TOKEN")
+
+    class _TgResp:
+        def __init__(self, payload=None, content=b""):
+            self._payload = payload or {}
+            self._content = content
+            self.status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+        def iter_content(self, chunk_size=1024):
+            if self._content:
+                yield self._content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_tg_get(url, **kwargs):
+        if "getFile" in url:
+            return _TgResp(payload={"ok": True, "result": {"file_path": "videos/file_9.mp4"}})
+        return _TgResp(content=b"ftypmp42telegram")
+
+    monkeypatch.setattr("requests.get", _fake_tg_get)
+    tg_loaded = unified_load_assets(
+        source_url="tgfile://BAACAgIAAxkBAAIB?name=produk_promo.mp4",
+        workdir=tmp_path / "tg_work",
+    )
+    assert len(tg_loaded.videos) == 1
+    assert tg_loaded.videos[0].name == "produk_promo.mp4"
+
+    # Verify Telegram v3.0 control tags don't leak into required hashtags
+    parsed_rules = parse_campaign_rules(
+        brief_docs=[],
+        telegram_brief="Wajib #KahfOfficial @kahf #hyperframes #studio #split #3clip #multi",
+        logo_files=[],
+    )
+    assert parsed_rules.required_hashtags == ["#KahfOfficial"]
+    assert parsed_rules.required_mentions == ["@kahf"]
+
     # Verify Groq unavailable / missing key automatically falls back to local transcribe_words
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     expected = [WordToken(word="Halo", start=0.1, end=0.5)]

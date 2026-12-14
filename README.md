@@ -6,7 +6,7 @@ Platform Auto-Clipper & Motion Campaign Studio open-source 100% yang berjalan di
 
 1. **Multi-Trigger Layer (`worker/index.js` & `android/`)**:
    - **Omalauncher HP Widget (`android/clipcloud.owl` & `clipcloud-tile.owl`) + CLI (`android/clipcloud-ctl`)**: pilih video dari HP, unggah ke release `staging-inputs` (otomatis membundel file brief `.pdf`/`.docx`/`.txt`/logo di folder sumber yang sama), atau kirim tautan YouTube/TikTok/IG/Drive, atur opsi Engine/Framing/Motion/B-Roll/Open Studio ZIP, dan pantau progress + unduh hasil langsung ke galeri HP.
-   - **Telegram Bot**: dukung tautan **Google Drive/Docs, YouTube, TikTok, Instagram, Facebook, X, maupun URL `.mp4`** plus flag brief (`#clip`, `#thread`, `#both`, `#hyperframes`, `#fast`, `#studio`).
+   - **Telegram Bot Interactive v3.1**: Control Panel inline keyboard (`/menu`, `/status`, `/cancel`, `/help` dengan preset ter-pin otomatis), dukung tautan **Google Drive/Docs, YouTube, TikTok, Instagram, Facebook, X, URL `.mp4`**, serta **upload video/ZIP langsung via Telegram (`<= 20 MB`)** plus pengiriman `editable_project.zip` balik ke chat.
    - **Open REST Webhook (`POST /api/dispatch`)**: endpoint terbuka terautentikasi (`Bearer <OPEN_API_KEY>` atau HMAC) untuk otomasi n8n / Make / cURL / CLI HP.
 2. **Modular Plugin Ecosystem (`plugins/`) & Open JSON Presets (`presets/`)**:
    - `plugins/ai/router.py`: Cascade Zero-Downtime **Gemini 3.x Flash -> Groq LLM -> OpenRouter Free -> Ollama** dengan ekstraktor JSON `<think>`-safe.

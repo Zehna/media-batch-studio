@@ -91,7 +91,7 @@ jobs:
           python-version: "3.11"
 
       - uses: actions/setup-node@v4
-        if: github.event.client_payload.render_engine == 'hyperframes' || github.event.client_payload.export_editable == 'true'
+        if: github.event.client_payload.render_engine == 'hyperframes' || github.event.client_payload.export_editable == 'true' || (github.event.client_payload.mode == 'both' && github.event.client_payload.render_engine != 'ffmpeg')
         with:
           node-version: "22"
 
@@ -125,7 +125,7 @@ jobs:
           pip install --quiet --upgrade pip
           pip install --quiet -r requirements.txt
           pip install --quiet --no-deps scenedetect
-          if [ "${{ github.event.client_payload.render_engine }}" = "hyperframes" ] || [ "${{ github.event.client_payload.export_editable }}" = "true" ]; then
+          if [ "${{ github.event.client_payload.render_engine }}" = "hyperframes" ] || [ "${{ github.event.client_payload.export_editable }}" = "true" ] || ( [ "${{ github.event.client_payload.mode }}" = "both" ] && [ "${{ github.event.client_payload.render_engine }}" != "ffmpeg" ] ); then
             npx --yes hyperframes browser ensure || true
           fi
 
@@ -167,16 +167,24 @@ jobs:
           TIKTOK_COOKIES_B64: ${{ secrets.TIKTOK_COOKIES_B64 }}
           PUBLISH_WEBHOOK_URL: ${{ secrets.PUBLISH_WEBHOOK_URL }}
           PUBLISH_WEBHOOK_SECRET: ${{ secrets.PUBLISH_WEBHOOK_SECRET }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
           DRIVE_URL: ${{ github.event.client_payload.drive_url }}
           BRIEF_TEXT: ${{ github.event.client_payload.brief_text }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           PIPELINE_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'auto' }}
           RENDER_ENGINE: ${{ github.event.client_payload.render_engine || 'auto' }}
+          FRAMING_MODE: ${{ github.event.client_payload.framing || 'auto_asd' }}
+          MAX_CLIPS: ${{ github.event.client_payload.max_clips || '1' }}
           EXPORT_EDITABLE: ${{ github.event.client_payload.export_editable || 'false' }}
           DISPATCH_TS: ${{ github.event.client_payload.ts }}
           DISPATCH_SIG: ${{ github.event.client_payload.sig }}
           STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id }}
         run: |
+          mkdir -p /tmp/job
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > /tmp/job/cookies.txt
+            export YT_COOKIES_PATH=/tmp/job/cookies.txt
+          fi
           python -m src.main
 
       - name: Zero-Artifact /tmp/job Cleanup

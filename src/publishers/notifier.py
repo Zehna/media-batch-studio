@@ -239,3 +239,24 @@ def send_telegram_video_fallback(chat_id: str, video_path: Path, caption: str) -
     except Exception as exc:
         logger.warning("Telegram %s failed (%s)", endpoint, type(exc).__name__)
         return False
+
+
+def send_telegram_document(chat_id: str, doc_path: Path, caption: str = "") -> bool:
+    """Send ZIP/artifact document (e.g. Open Studio editable_project.zip) privately to Telegram."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id or not doc_path.exists():
+        return False
+    if caption:
+        REDACTOR.register(caption)
+    try:
+        with doc_path.open("rb") as fh:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": chat_id, "caption": caption[:1024]},
+                files={"document": (doc_path.name, fh, "application/zip")},
+                timeout=180,
+            )
+        return resp.ok
+    except Exception as exc:
+        logger.warning("Telegram sendDocument failed (%s)", type(exc).__name__)
+        return False

@@ -49,6 +49,44 @@ def _is_google_url(url: str) -> bool:
     )
 
 
+def _download_telegram_file(tg_url: str, dest_dir: Path) -> tuple[Path, str]:
+    """Resolve `tgfile://<file_id>?name=<filename>` securely via TELEGRAM_BOT_TOKEN inside Actions."""
+    import requests
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN dibutuhkan untuk mengunduh file dari Telegram.")
+    REDACTOR.register(token)
+
+    parsed = urllib.parse.urlparse(tg_url)
+    file_id = parsed.netloc or parsed.path.lstrip("/")
+    qs = urllib.parse.parse_qs(parsed.query)
+    raw_name = (qs.get("name") or ["telegram_upload.mp4"])[0]
+    safe_name = Path(urllib.parse.unquote(raw_name)).name or "telegram_upload.mp4"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name)
+
+    meta_resp = requests.get(
+        f"https://api.telegram.org/bot{token}/getFile",
+        params={"file_id": file_id},
+        timeout=30,
+    )
+    meta_resp.raise_for_status()
+    file_path = (meta_resp.json().get("result") or {}).get("file_path") or ""
+    if not file_path:
+        raise RuntimeError("Telegram getFile tidak mengembalikan file_path.")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / safe_name
+    dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    with requests.get(dl_url, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        with target.open("wb") as fh:
+            for chunk in r.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    fh.write(chunk)
+    return target, target.stem
+
+
 def _download_staging_release(
     staging_asset: str,
     repo: str,
@@ -156,6 +194,21 @@ def unified_load_assets(
         _extract_safe_zips(input_dir)
         classified = _classify_files(input_dir)
         if not classified.videos and target.exists():
+            classified.videos.append(target)
+        return UnifiedAssets(
+            raw_dir=classified.raw_dir,
+            video_title=title,
+            videos=classified.videos,
+            brief_docs=classified.brief_docs,
+            logos=classified.logos,
+            bgm_files=classified.bgm_files,
+        )
+
+    if src.startswith("tgfile://"):
+        target, title = _download_telegram_file(src, input_dir)
+        _extract_safe_zips(input_dir)
+        classified = _classify_files(input_dir)
+        if not classified.videos and target.exists() and target.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".m4v"}:
             classified.videos.append(target)
         return UnifiedAssets(
             raw_dir=classified.raw_dir,

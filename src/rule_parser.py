@@ -83,7 +83,11 @@ def _heuristic_parse_rules(
 
     hashtags = re.findall(r"#[A-Za-z0-9_]{2,40}", corpus)
     # Remove mode/engine directive tags from required campaign hashtags
-    _flag_tags = {"#clip", "#thread", "#both", "#hyperframes", "#fast", "#studio", "#open", "#editable"}
+    _flag_tags = {
+        "#clip", "#multi", "#thread", "#both",
+        "#hyperframes", "#fast", "#studio", "#open", "#editable",
+        "#split", "#blur", "#1clip", "#2clip", "#3clip", "#4clip", "#5clip",
+    }
     hashtags = [h for h in hashtags if h.lower() not in _flag_tags]
     mentions = re.findall(r"@[A-Za-z0-9_.]{2,40}", corpus)
 
