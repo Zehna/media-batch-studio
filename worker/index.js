@@ -5,6 +5,17 @@
 
 import MINIAPP_HTML from "./miniapp.html";
 
+function computeMiniappEtag(content) {
+  let h = 2166136261;
+  for (let i = 0; i < content.length; i++) {
+    h ^= content.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `"miniapp-v36-${content.length}-${(h >>> 0).toString(16)}"`;
+}
+
+const MINIAPP_ETAG = computeMiniappEtag(MINIAPP_HTML);
+
 const MEDIA_URL_REGEX =
   /https?:\/\/(?:(?:drive|docs)\.google\.com|(?:www\.|m\.|vm\.|vt\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|fb\.watch|facebook\.com|x\.com|twitter\.com))\/[^\s<>"]+|https?:\/\/[^\s<>"]+\.(?:mp4|mov|mkv|webm)(?:\?[^\s<>"]*)?/i;
 
@@ -469,14 +480,14 @@ async function handleApiHealth(request, env) {
   }
   const hasSecurity = Boolean(env.DISPATCH_SHARED_SECRET || env.OPEN_API_KEY);
   const checks = [
-    { name: "Telegram Mini App & Bot API", ok: hasTg, detail: "initData HMAC-SHA256 & Chat Mirror" },
-    { name: "GitHub Actions Cloud Runner", ok: ghLive, detail: `${env.GITHUB_OWNER || "-"}/${env.GITHUB_REPO || "-"}` },
+    { name: "Telegram Mini App & Bot API", ok: hasTg, detail: "initData HMAC-SHA256 · ETag 304 Cache" },
+    { name: "GitHub Actions Cloud Runner", ok: ghLive, detail: `${env.GITHUB_OWNER || "-"}/${env.GITHUB_REPO || "-"} · Matrix Ready` },
     { name: "Zero-Echo Security & Open API", ok: hasSecurity, detail: "HMAC-SHA256 + Bearer Auth" },
   ];
   const passed = checks.filter((c) => c.ok).length;
   return jsonResp({
     ok: true,
-    version: "3.5",
+    version: "3.6",
     score: `${passed}/${checks.length}`,
     all_ready: passed === checks.length,
     checks,
@@ -692,14 +703,28 @@ export default {
     const url = new URL(request.url);
     const appUrl = `${url.origin}/app`;
 
-    // 1. Mini App HTML & Health Discovery
+    // 1. Mini App HTML (Edge ETag + 304 Not Modified) & Health Discovery
     if (request.method === "GET") {
       if (url.pathname === "/app" || url.pathname === "/miniapp") {
+        const inm = (request.headers.get("If-None-Match") || "").trim();
+        const cleanInm = inm.replace(/^W\//, "");
+        if (cleanInm && cleanInm === MINIAPP_ETAG) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              ETag: MINIAPP_ETAG,
+              "Cache-Control": "no-cache, must-revalidate, no-transform",
+              Vary: "Accept-Encoding",
+            },
+          });
+        }
         return new Response(MINIAPP_HTML, {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
+            ETag: MINIAPP_ETAG,
+            "Cache-Control": "no-cache, must-revalidate, no-transform",
+            Vary: "Accept-Encoding",
           },
         });
       }
@@ -712,8 +737,9 @@ export default {
       return jsonResp({
         ok: true,
         service: "media-batch-studio-bridge",
-        version: "3.5",
+        version: "3.6",
         miniapp: "/app",
+        etag: MINIAPP_ETAG,
       });
     }
 

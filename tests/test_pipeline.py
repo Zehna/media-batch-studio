@@ -826,6 +826,16 @@ def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -
         "--bg-canvas: #070a12",
         "--bg-card: #111726",
         "--bg-elevated: #192234",
+        "--tg-viewport-stable-height",
+        "--tg-content-safe-area-inset-top",
+        "visibility: hidden;",
+        "content-visibility: auto;",
+        "white-space: pre;",
+        "preset-btn-calm",
+        "Copy cURL",
+        "CloudStorage",
+        "DeviceStorage",
+        "isVersionAtLeast",
         "telegram-web-app.js",
         "tg.MainButton",
         "tg.HapticFeedback",
@@ -834,6 +844,11 @@ def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -
         "Studio Tuning Drawer",
         "Quick Edit",
     ):
-        assert token in miniapp_src, f"Missing v3.5 UI Craft contract token: {token}"
+        assert token in miniapp_src, f"Missing v3.6 UI Craft contract token: {token}"
+    assert "min-height: 100vh" not in miniapp_src
+    assert "word-break: break-all" not in miniapp_src
+
+    worker_src = (PROJECT_ROOT / "worker" / "index.js").read_text(encoding="utf-8")
+    assert "If-None-Match" in worker_src and "status: 304" in worker_src and "MINIAPP_ETAG" in worker_src
 
 

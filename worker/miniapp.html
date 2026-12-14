@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#070a12" />
-  <title>ClipCloud Studio v3.5</title>
+  <title>ClipCloud Studio v3.6</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
@@ -12,6 +12,7 @@
       --bg-card: #111726;
       --bg-elevated: #192234;
       --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-secondary: rgba(255, 255, 255, 0.10);
       --border-active: rgba(245, 158, 11, 0.58);
       --inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
       --text-primary: #f8fafc;
@@ -25,7 +26,8 @@
       --radius-card: 14px;
       --radius-chip: 10px;
       --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-top: calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px));
+      --safe-bottom: max(var(--tg-safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
     }
 
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -37,16 +39,16 @@
       font-family: -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Inter", "Segoe UI", Roboto, sans-serif;
       font-size: 14px;
       line-height: 1.4;
-      min-height: 100vh;
+      min-height: var(--tg-viewport-stable-height, 100dvh);
       overflow-x: hidden;
       -webkit-font-smoothing: antialiased;
     }
 
-    /* Dynamic Mode Ambient Aura */
+    /* Dynamic Mode Ambient Aura (GPU-composited) */
     .aura-backdrop {
       position: fixed;
       inset: 0 0 auto 0;
-      height: 280px;
+      height: 260px;
       pointer-events: none;
       z-index: 0;
       background: radial-gradient(
@@ -55,7 +57,7 @@
         rgba(var(--accent-rgb), 0.04) 48%,
         rgba(7, 10, 18, 0) 100%
       );
-      transition: background 320ms var(--ease-spring);
+      will-change: opacity;
     }
 
     .app-shell {
@@ -63,10 +65,8 @@
       z-index: 1;
       max-width: 480px;
       margin: 0 auto;
-      padding: 14px 14px calc(88px + var(--safe-bottom));
-    }
-    body.in-tg .app-shell {
-      padding-bottom: calc(28px + var(--safe-bottom));
+      min-height: var(--tg-viewport-stable-height, 100dvh);
+      padding: calc(var(--safe-top) + 10px) 14px calc(var(--safe-bottom) + 88px);
     }
 
     /* Header */
@@ -91,14 +91,16 @@
       display: flex;
       align-items: center;
       gap: 5px;
+      font-variant-numeric: tabular-nums;
     }
     .brand-dot {
       width: 6px;
       height: 6px;
       border-radius: 99px;
       background: var(--accent);
-      box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.8);
+      box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.75);
       display: inline-block;
+      flex: 0 0 auto;
     }
     .health-pill {
       display: inline-flex;
@@ -129,7 +131,7 @@
     }
     .health-pill.warn .health-dot { background: #f59e0b; }
 
-    /* Sliding Pill Segmented Bar */
+    /* Sliding Pill Segmented Bar (GPU transform only) */
     .tab-bar {
       position: relative;
       display: grid;
@@ -149,7 +151,8 @@
       width: calc((100% - 8px) / 4);
       background: var(--text-primary);
       border-radius: 9px;
-      transition: transform 220ms var(--ease-spring);
+      transition: transform 200ms var(--ease-spring);
+      will-change: transform;
       z-index: 0;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
     }
@@ -164,20 +167,25 @@
       min-height: 36px;
       border-radius: 9px;
       cursor: pointer;
-      transition: color 180ms ease;
     }
-    .tab-btn.active {
-      color: #070a12;
-    }
+    .tab-btn.active { color: #070a12; }
 
-    .tab-panel { display: none; animation: fadeIn 180ms ease; }
-    .tab-panel.active { display: block; }
-    @keyframes fadeIn {
+    .tab-panel {
+      display: none;
+      content-visibility: auto;
+      contain-intrinsic-size: auto 420px;
+    }
+    .tab-panel.active {
+      display: block;
+      content-visibility: visible;
+      animation: tabFade 180ms var(--ease-spring);
+    }
+    @keyframes tabFade {
       from { opacity: 0; transform: translateY(4px); }
       to { opacity: 1; transform: translateY(0); }
     }
 
-    /* Section Labels & Cards */
+    /* Section Labels & 3-Layer Cards */
     .sec-label {
       font-size: 10.5px;
       font-weight: 800;
@@ -188,6 +196,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
     .card {
       background: var(--bg-card);
@@ -197,12 +206,14 @@
       padding: 12px;
       margin-bottom: 12px;
     }
+    .offscreen-card {
+      content-visibility: auto;
+      contain-intrinsic-size: auto 160px;
+    }
     .spring-tap {
-      transition: transform 200ms var(--ease-spring), border-color 180ms ease, background 180ms ease;
+      transition: transform 180ms var(--ease-spring), opacity 180ms ease;
     }
-    .spring-tap:active {
-      transform: scale(0.97);
-    }
+    .spring-tap:active { transform: scale(0.97); }
 
     /* 1-Tap Horizontal Snap-Scroll Recipe Cards */
     .recipe-rail {
@@ -213,6 +224,7 @@
       padding-bottom: 4px;
       margin-bottom: 12px;
       scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
     }
     .recipe-rail::-webkit-scrollbar { display: none; }
     .recipe-card {
@@ -225,38 +237,19 @@
       text-align: left;
       cursor: pointer;
       color: #fff;
-      position: relative;
-      overflow: hidden;
       min-height: 76px;
     }
     .recipe-card.selected {
       box-shadow: 0 0 0 2px #fff, inset 0 1px 0 rgba(255, 255, 255, 0.25);
     }
-    .recipe-card[data-theme="amber"] {
-      background: linear-gradient(145deg, #d97706 0%, #92400e 100%);
-    }
-    .recipe-card[data-theme="cyan"] {
-      background: linear-gradient(145deg, #0284c7 0%, #0f3d63 100%);
-    }
-    .recipe-card[data-theme="teal"] {
-      background: linear-gradient(145deg, #0d9488 0%, #114346 100%);
-    }
-    .recipe-card[data-theme="violet"] {
-      background: linear-gradient(145deg, #7c3aed 0%, #3b1c78 100%);
-    }
-    .recipe-name {
-      font-size: 13px;
-      font-weight: 800;
-      letter-spacing: -0.01em;
-      margin-bottom: 4px;
-    }
-    .recipe-meta {
-      font-size: 10.5px;
-      line-height: 1.3;
-      color: rgba(255, 255, 255, 0.86);
-    }
+    .recipe-card[data-theme="amber"]  { background: linear-gradient(145deg, #d97706 0%, #92400e 100%); }
+    .recipe-card[data-theme="cyan"]   { background: linear-gradient(145deg, #0284c7 0%, #0f3d63 100%); }
+    .recipe-card[data-theme="teal"]   { background: linear-gradient(145deg, #0d9488 0%, #114346 100%); }
+    .recipe-card[data-theme="violet"] { background: linear-gradient(145deg, #7c3aed 0%, #3b1c78 100%); }
+    .recipe-name { font-size: 13px; font-weight: 800; letter-spacing: -0.01em; margin-bottom: 4px; }
+    .recipe-meta { font-size: 10.5px; line-height: 1.3; color: rgba(255, 255, 255, 0.86); }
 
-    /* Smart URL / Brief Input */
+    /* Smart URL & Brief Input */
     .input-head {
       display: flex;
       align-items: center;
@@ -271,6 +264,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
     }
     .platform-badge {
       display: none;
@@ -278,13 +272,14 @@
       font-weight: 800;
       padding: 2px 7px;
       border-radius: 99px;
-      background: rgba(var(--accent-rgb), 0.18);
+      background: rgba(var(--accent-rgb), 0.16);
       color: var(--accent);
       border: 1px solid rgba(var(--accent-rgb), 0.35);
+      white-space: nowrap;
     }
     .platform-badge.show { display: inline-flex; }
-    .paste-btn {
-      border: 1px solid var(--border-hairline);
+    .pill-action-btn {
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-primary);
       border-radius: 8px;
@@ -293,6 +288,7 @@
       font-size: 11.5px;
       font-weight: 700;
       cursor: pointer;
+      white-space: nowrap;
     }
     .field-input, .field-textarea {
       width: 100%;
@@ -304,24 +300,17 @@
       font-size: 13px;
       font-family: inherit;
       outline: none;
-      transition: border-color 160ms ease;
     }
     .field-input:focus, .field-textarea:focus {
       border-color: rgba(var(--accent-rgb), 0.65);
     }
-    .field-input::placeholder, .field-textarea::placeholder {
-      color: var(--text-muted);
-    }
-    .brief-mini {
-      margin-top: 7px;
-      font-size: 12px;
-      padding: 8px 11px;
-    }
+    .field-input::placeholder, .field-textarea::placeholder { color: var(--text-muted); }
+    .brief-mini { margin-top: 7px; font-size: 12px; padding: 8px 11px; }
 
     /* Core Controls + Live 9:16 Mini Preview Grid */
     .studio-split {
       display: grid;
-      grid-template-columns: minmax(0, 1.32fr) minmax(112px, 0.86fr);
+      grid-template-columns: minmax(0, 1.38fr) minmax(112px, 0.84fr);
       gap: 10px;
       margin-bottom: 12px;
     }
@@ -331,16 +320,13 @@
       flex-direction: column;
       justify-content: space-between;
       gap: 9px;
+      min-width: 0;
     }
-    .seg-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
+    .seg-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     .chip-btn {
       min-height: 42px;
       border-radius: var(--radius-chip);
-      border: 1px solid var(--border-hairline);
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-secondary);
       font-size: 12px;
@@ -351,46 +337,79 @@
       align-items: center;
       justify-content: center;
       gap: 5px;
+      white-space: nowrap;
     }
     .chip-btn.active {
       background: var(--accent);
       color: var(--accent-ink);
-      border-color: rgba(255, 255, 255, 0.25);
-      box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.28);
+      border-color: transparent;
+      box-shadow: 0 4px 12px rgba(var(--accent-rgb), 0.25);
     }
+
+    /* 2-Line Stacked Engine Button (v3.6 Clean Hierarchy) */
     .engine-cycle {
       width: 100%;
-      min-height: 42px;
+      min-height: 48px;
       border-radius: var(--radius-chip);
-      border: 1px solid rgba(var(--accent-rgb), 0.48);
-      background: rgba(var(--accent-rgb), 0.1);
+      border: 1px solid rgba(var(--accent-rgb), 0.44);
+      background: rgba(var(--accent-rgb), 0.08);
       color: var(--text-primary);
-      font-size: 12px;
-      font-weight: 700;
-      padding: 8px 10px;
+      padding: 7px 10px;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
+      text-align: left;
     }
-    .engine-cycle span.tag {
-      font-size: 10px;
-      color: var(--accent);
+    .engine-stack { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .engine-kicker {
+      font-size: 9.5px;
       font-weight: 800;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--text-muted);
     }
-    .aura-row {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
+    .engine-val {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .engine-tag {
+      flex: 0 0 auto;
+      font-size: 10.5px;
+      font-weight: 800;
+      color: var(--accent);
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: rgba(var(--accent-rgb), 0.14);
+      border: 1px solid rgba(var(--accent-rgb), 0.30);
+    }
+
+    /* Scrollable AI Mode Row (All 5 modes cleanly accessible without clipping) */
+    .aura-scroll {
+      display: flex;
       gap: 5px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 1px;
     }
+    .aura-scroll::-webkit-scrollbar { display: none; }
     .aura-chip {
+      flex: 0 0 auto;
       min-height: 36px;
+      padding: 0 11px;
       border-radius: 9px;
-      border: 1px solid var(--border-hairline);
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-secondary);
       font-size: 11.5px;
       font-weight: 700;
+      white-space: nowrap;
       cursor: pointer;
     }
     .aura-chip.active {
@@ -398,28 +417,34 @@
       color: var(--accent-ink);
       border-color: transparent;
     }
+
+    /* Single-Line Non-Wrapping Metrics + Stepper */
     .core-summary {
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       padding-top: 2px;
     }
-    .mini-step-group {
-      display: inline-flex;
-      gap: 4px;
+    .core-metric {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
     }
+    .mini-step-group { display: inline-flex; gap: 5px; flex: 0 0 auto; }
     .mini-step {
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
-      border: 1px solid var(--border-hairline);
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-primary);
       font-weight: 800;
-      font-size: 12px;
+      font-size: 13px;
       cursor: pointer;
     }
 
@@ -438,21 +463,22 @@
       letter-spacing: 0.08em;
       color: var(--text-secondary);
       text-transform: uppercase;
+      white-space: nowrap;
     }
     .phone-frame {
       position: relative;
       width: 100%;
       aspect-ratio: 9 / 16;
-      max-height: 205px;
+      max-height: 204px;
       border-radius: 12px;
       background: linear-gradient(180deg, #10192d 0%, #090e1a 100%);
-      border: 1.5px solid rgba(var(--accent-rgb), 0.52);
+      border: 1.5px solid rgba(var(--accent-rgb), 0.50);
       overflow: hidden;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      padding: 10px 7px 14px;
-      box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.55);
+      padding: 10px 7px 13px;
+      box-shadow: inset 0 0 22px rgba(0, 0, 0, 0.52);
     }
     .preview-progress {
       position: absolute;
@@ -464,7 +490,7 @@
     }
     .safe-zone-guide {
       position: absolute;
-      inset: 14px 12px 26px 8px;
+      inset: 14px 12px 24px 8px;
       border: 1px dashed rgba(255, 255, 255, 0.14);
       border-radius: 6px;
       pointer-events: none;
@@ -475,7 +501,7 @@
       margin: 4px auto 0;
       padding: 3px 6px;
       border-radius: 6px;
-      background: rgba(15, 23, 42, 0.85);
+      background: rgba(15, 23, 42, 0.88);
       border: 1px solid rgba(255, 255, 255, 0.16);
       color: #fff;
       font-size: 8px;
@@ -485,7 +511,6 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      letter-spacing: 0.02em;
     }
     .preview-stage {
       position: relative;
@@ -495,45 +520,26 @@
       align-items: center;
       justify-content: center;
     }
-    .preview-stage svg {
-      width: 78%;
-      height: 78%;
-      opacity: 0.88;
-    }
+    .preview-stage svg { width: 78%; height: 78%; opacity: 0.88; }
     .preview-sub {
       position: relative;
       z-index: 2;
-      margin: 0 auto 4px;
+      margin: 0 auto 3px;
       text-align: center;
       font-size: 9.5px;
       font-weight: 900;
       letter-spacing: 0.02em;
       padding: 2px 7px;
       border-radius: 5px;
-      transition: all 180ms ease;
     }
-    .preview-sub.style-editorial {
-      color: var(--accent);
-      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-      text-transform: uppercase;
-    }
-    .preview-sub.style-karaoke {
-      background: var(--accent);
-      color: #070a12;
-      text-transform: uppercase;
-    }
-    .preview-sub.style-clean {
-      background: rgba(7, 10, 18, 0.84);
-      color: #f8fafc;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      font-weight: 700;
-      text-transform: none;
-    }
+    .preview-sub.style-editorial { color: var(--accent); text-shadow: 0 1px 4px rgba(0,0,0,0.9); text-transform: uppercase; }
+    .preview-sub.style-karaoke   { background: var(--accent); color: #070a12; text-transform: uppercase; }
+    .preview-sub.style-clean     { background: rgba(7,10,18,0.88); color: #f8fafc; border: 1px solid rgba(255,255,255,0.16); font-weight: 700; }
 
     /* Collapsible Studio Tuning Trigger Row */
     .drawer-trigger {
       width: 100%;
-      min-height: 54px;
+      min-height: 56px;
       background: var(--bg-card);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-card);
@@ -547,21 +553,9 @@
       text-align: left;
       color: var(--text-primary);
     }
-    .drawer-trigger-title {
-      font-size: 13px;
-      font-weight: 800;
-    }
-    .drawer-trigger-sub {
-      font-size: 11px;
-      color: var(--text-secondary);
-      margin-top: 2px;
-    }
-    .drawer-trigger-cta {
-      font-size: 12px;
-      font-weight: 800;
-      color: var(--accent);
-      white-space: nowrap;
-    }
+    .drawer-trigger-title { font-size: 13px; font-weight: 800; }
+    .drawer-trigger-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+    .drawer-trigger-cta { font-size: 12px; font-weight: 800; color: var(--accent); white-space: nowrap; }
 
     /* Sticky Web Fallback CTA (Hidden when inside Telegram Native MainButton) */
     .web-cta-dock {
@@ -570,7 +564,7 @@
       right: 0;
       bottom: 0;
       z-index: 20;
-      padding: 10px 14px calc(12px + var(--safe-bottom));
+      padding: 10px 14px calc(var(--safe-bottom) + 12px);
       background: linear-gradient(180deg, rgba(7, 10, 18, 0) 0%, rgba(7, 10, 18, 0.96) 28%);
     }
     body.in-tg .web-cta-dock { display: none; }
@@ -588,26 +582,17 @@
       background: var(--accent);
       color: var(--accent-ink);
       cursor: pointer;
-      box-shadow: 0 8px 24px rgba(var(--accent-rgb), 0.34);
+      box-shadow: 0 8px 22px rgba(var(--accent-rgb), 0.30);
     }
-    .web-cta-main {
-      font-size: 13.5px;
-      font-weight: 900;
-      letter-spacing: 0.02em;
-    }
-    .web-cta-sub {
-      font-size: 10.5px;
-      font-weight: 700;
-      opacity: 0.85;
-    }
+    .web-cta-main { font-size: 13.5px; font-weight: 900; letter-spacing: 0.02em; }
+    .web-cta-sub  { font-size: 10.5px; font-weight: 700; opacity: 0.85; }
 
-    /* Slide-Up Drawers & Modals */
+    /* Slide-Up Drawers with Grab Handle + Sticky Safe-Area Footer */
     .sheet-backdrop {
       position: fixed;
       inset: 0;
       z-index: 50;
-      background: rgba(3, 6, 14, 0.78);
-      backdrop-filter: blur(8px);
+      background: rgba(3, 6, 14, 0.82);
       display: none;
       align-items: flex-end;
       justify-content: center;
@@ -616,158 +601,61 @@
     .sheet-panel {
       width: 100%;
       max-width: 480px;
-      max-height: 88vh;
-      overflow-y: auto;
+      max-height: calc(var(--tg-viewport-stable-height, 100dvh) - var(--safe-top) - 24px);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
       background: #0d1320;
       border-top: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 20px 20px 0 0;
-      padding: 16px 15px calc(18px + var(--safe-bottom));
       box-shadow: 0 -16px 40px rgba(0, 0, 0, 0.65);
-      animation: slideUp 220ms var(--ease-spring);
+      animation: slideUp 200ms var(--ease-spring);
+      will-change: transform, opacity;
     }
     @keyframes slideUp {
-      from { transform: translateY(36px); opacity: 0; }
-      to { transform: translateY(0); opacity: 1; }
+      from { transform: translateY(32px); opacity: 0; }
+      to   { transform: translateY(0); opacity: 1; }
+    }
+    .sheet-grab {
+      width: 38px;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.22);
+      margin: 10px auto 6px;
+      flex: 0 0 auto;
     }
     .sheet-head {
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      margin-bottom: 14px;
+      padding: 4px 15px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex: 0 0 auto;
     }
     .sheet-title { font-size: 16px; font-weight: 800; margin: 0; }
-    .sheet-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+    .sheet-sub   { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
     .sheet-close {
       min-width: 34px;
       min-height: 34px;
       border-radius: 99px;
-      border: 1px solid var(--border-hairline);
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-primary);
       font-size: 15px;
       cursor: pointer;
     }
-
-    /* Visual Wireframe Framing Cards */
-    .visual-grid-3 {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      margin-bottom: 14px;
+    .sheet-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 14px 15px 16px;
     }
-    .visual-card {
-      background: var(--bg-card);
-      border: 1.5px solid var(--border-hairline);
-      border-radius: 12px;
-      padding: 10px 7px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 7px;
-      cursor: pointer;
-      color: var(--text-secondary);
-      min-height: 98px;
-      justify-content: center;
+    .sheet-footer {
+      flex: 0 0 auto;
+      padding: 12px 15px calc(var(--safe-bottom) + 16px);
+      background: #0d1320;
+      border-top: 1px solid var(--border-hairline);
     }
-    .visual-card.active {
-      border-color: var(--accent);
-      background: rgba(var(--accent-rgb), 0.12);
-      color: var(--text-primary);
-      box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.35);
-    }
-    .visual-card-label {
-      font-size: 11px;
-      font-weight: 700;
-      text-align: center;
-    }
-
-    /* Typography Sample Badges inside Subtitle Selector */
-    .typo-sample {
-      padding: 5px 8px;
-      border-radius: 7px;
-      font-size: 11px;
-      line-height: 1.1;
-      text-align: center;
-    }
-    .typo-sample.ed {
-      color: #f8fafc;
-      font-weight: 900;
-      letter-spacing: 0.02em;
-      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
-    }
-    .typo-sample.kar {
-      background: #f59e0b;
-      color: #070a12;
-      font-weight: 900;
-      letter-spacing: 0.03em;
-    }
-    .typo-sample.box {
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      color: #e2e8f0;
-      font-weight: 700;
-    }
-
-    /* Motion 3-Way Segmented */
-    .seg-3 {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      margin-bottom: 14px;
-    }
-
-    /* 2x2 Pro Feature Toggles */
-    .toggle-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      margin-bottom: 16px;
-    }
-    .toggle-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-hairline);
-      border-radius: 12px;
-      padding: 10px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      cursor: pointer;
-      min-height: 54px;
-      text-align: left;
-    }
-    .toggle-card.active {
-      border-color: rgba(var(--accent-rgb), 0.45);
-      background: var(--bg-elevated);
-    }
-    .toggle-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
-    .toggle-sub { font-size: 10px; color: var(--text-secondary); margin-top: 2px; }
-    .switch-pill {
-      flex: 0 0 34px;
-      height: 20px;
-      border-radius: 99px;
-      background: #334155;
-      position: relative;
-      transition: background 180ms ease;
-    }
-    .switch-pill::after {
-      content: "";
-      position: absolute;
-      top: 2px;
-      left: 2px;
-      width: 16px;
-      height: 16px;
-      border-radius: 99px;
-      background: #fff;
-      transition: transform 180ms var(--ease-spring);
-    }
-    .toggle-card.active .switch-pill {
-      background: var(--accent);
-    }
-    .toggle-card.active .switch-pill::after {
-      transform: translateX(14px);
-    }
-
     .sheet-apply-btn {
       width: 100%;
       min-height: 48px;
@@ -781,22 +669,119 @@
       cursor: pointer;
     }
 
-    /* Preset Archetype Cards */
-    .preset-item {
+    /* Visual Wireframe Framing & Subtitle Cards */
+    .visual-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+    .visual-card {
+      background: var(--bg-card);
+      border: 1.5px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 10px 7px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      color: var(--text-secondary);
+      min-height: 96px;
+      justify-content: center;
     }
-    .swatch-row {
+    .visual-card.active {
+      border-color: var(--accent);
+      background: rgba(var(--accent-rgb), 0.12);
+      color: var(--text-primary);
+    }
+    .visual-card-label { font-size: 11px; font-weight: 700; text-align: center; }
+    .typo-sample { padding: 5px 8px; border-radius: 7px; font-size: 11px; line-height: 1.1; text-align: center; }
+    .typo-sample.ed  { color: #f8fafc; font-weight: 900; letter-spacing: 0.02em; text-shadow: 0 2px 6px rgba(0,0,0,0.8); }
+    .typo-sample.kar { background: #f59e0b; color: #070a12; font-weight: 900; letter-spacing: 0.03em; }
+    .typo-sample.box { background: rgba(15,23,42,0.92); border: 1px solid rgba(255,255,255,0.16); color: #e2e8f0; font-weight: 700; }
+
+    .seg-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 14px; }
+
+    /* 2x2 Pro Feature Toggles */
+    .toggle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 4px; }
+    .toggle-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 10px;
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 6px;
+      cursor: pointer;
+      min-height: 54px;
+      text-align: left;
     }
-    .swatch {
-      width: 18px;
-      height: 18px;
-      border-radius: 6px;
-      border: 1px solid rgba(255, 255, 255, 0.2);
+    .toggle-card.active { border-color: rgba(var(--accent-rgb), 0.45); background: var(--bg-elevated); }
+    .toggle-title { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+    .toggle-sub   { font-size: 10px; color: var(--text-secondary); margin-top: 2px; }
+    .switch-pill {
+      flex: 0 0 34px;
+      height: 20px;
+      border-radius: 99px;
+      background: #334155;
+      position: relative;
+    }
+    .switch-pill::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 99px;
+      background: #fff;
+      transition: transform 180ms var(--ease-spring);
+      will-change: transform;
+    }
+    .toggle-card.active .switch-pill { background: var(--accent); }
+    .toggle-card.active .switch-pill::after { transform: translateX(14px); }
+
+    /* Tab Preset — Strict 60-30-10 Calm Restraint */
+    .preset-card {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      border: 1px solid var(--border-hairline);
+    }
+    .preset-card.is-active {
+      border: 1.5px solid var(--accent);
+      background: linear-gradient(180deg, rgba(var(--accent-rgb), 0.09) 0%, #111726 100%);
+    }
+    .preset-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .preset-name-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .active-pill-tag {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: rgba(var(--accent-rgb), 0.18);
+      color: var(--accent);
+      border: 1px solid rgba(var(--accent-rgb), 0.40);
+      white-space: nowrap;
+    }
+    .swatch-row { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+    .swatch { width: 16px; height: 16px; border-radius: 5px; border: 1px solid rgba(255, 255, 255, 0.22); }
+    .preset-btn-calm {
+      min-height: 42px;
+      border-radius: 10px;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .preset-btn-active {
+      min-height: 42px;
+      border-radius: 10px;
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
     }
 
     /* Runs History & Shimmer Skeletons */
@@ -813,21 +798,10 @@
       0% { background-position: 200% 0; }
       100% { background-position: -200% 0; }
     }
-    .run-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 8px;
-      margin-bottom: 6px;
-    }
+    .run-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
     .run-title { font-size: 13px; font-weight: 800; color: var(--text-primary); }
-    .run-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; font-variant-numeric: tabular-nums; }
-    .badge-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-      margin-bottom: 9px;
-    }
+    .run-sub   { font-size: 11px; color: var(--text-secondary); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
     .qa-badge {
       font-size: 10px;
       font-weight: 800;
@@ -836,31 +810,16 @@
       background: rgba(16, 185, 129, 0.14);
       color: #6ee7b7;
       border: 1px solid rgba(16, 185, 129, 0.3);
+      white-space: nowrap;
     }
-    .qa-badge.info {
-      background: rgba(14, 165, 233, 0.14);
-      color: #7dd3fc;
-      border-color: rgba(14, 165, 233, 0.3);
-    }
-    .qa-badge.warn {
-      background: rgba(245, 158, 11, 0.14);
-      color: #fcd34d;
-      border-color: rgba(245, 158, 11, 0.3);
-    }
-    .qa-badge.err {
-      background: rgba(239, 68, 68, 0.14);
-      color: #fca5a5;
-      border-color: rgba(239, 68, 68, 0.3);
-    }
-    .run-actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 7px;
-    }
+    .qa-badge.info { background: rgba(14, 165, 233, 0.14); color: #7dd3fc; border-color: rgba(14, 165, 233, 0.3); }
+    .qa-badge.warn { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.3); }
+    .qa-badge.err  { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.3); }
+    .run-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
     .act-btn {
-      min-height: 38px;
+      min-height: 40px;
       border-radius: 9px;
-      border: 1px solid var(--border-hairline);
+      border: 1px solid var(--border-secondary);
       background: var(--bg-elevated);
       color: var(--text-primary);
       font-size: 11.5px;
@@ -871,51 +830,42 @@
       justify-content: center;
       cursor: pointer;
     }
-    .act-btn.primary {
-      background: var(--accent);
-      color: var(--accent-ink);
-      border-color: transparent;
-    }
-    .act-btn.danger {
-      background: rgba(239, 68, 68, 0.15);
-      color: #fca5a5;
-      border-color: rgba(239, 68, 68, 0.35);
-    }
-    .act-btn.full {
-      grid-column: 1 / -1;
-      border-color: rgba(var(--accent-rgb), 0.35);
-      color: var(--accent);
-    }
+    .act-btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+    .act-btn.danger  { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .act-btn.full    { grid-column: 1 / -1; border-color: rgba(var(--accent-rgb), 0.34); color: var(--accent); }
 
-    /* Setup List */
+    /* Tab Setup & Non-Wrapping Code Block */
     .setup-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
       padding: 9px 0;
       border-bottom: 1px solid var(--border-hairline);
       font-size: 12.5px;
     }
     .setup-row:last-child { border-bottom: 0; }
-    .code-box {
+    pre.code-box {
+      margin: 0;
       background: #0a0f1c;
       border: 1px solid var(--border-hairline);
       border-radius: 10px;
-      padding: 10px;
+      padding: 11px 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
+      line-height: 1.5;
       color: #cbd5e1;
+      white-space: pre;
       overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-all;
+      word-break: normal;
+      -webkit-overflow-scrolling: touch;
     }
 
-    /* Toast */
+    /* Zero-Peek Toast (Guaranteed Invisible When Idle) */
     .toast {
       position: fixed;
       left: 50%;
-      top: 14px;
-      transform: translateX(-50%) translateY(-80px);
+      top: calc(var(--safe-top) + 12px);
       z-index: 90;
       background: #192234;
       border: 1px solid rgba(255, 255, 255, 0.18);
@@ -924,17 +874,26 @@
       border-radius: 12px;
       font-size: 12.5px;
       font-weight: 700;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
-      transition: transform 240ms var(--ease-spring);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
       max-width: 92vw;
       text-align: center;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transform: translate(-50%, -120%);
+      transition: transform 200ms var(--ease-spring), opacity 180ms ease, visibility 180ms ease;
+      will-change: transform, opacity;
     }
-    .toast.show { transform: translateX(-50%) translateY(0); }
+    .toast.show {
+      opacity: 1;
+      visibility: visible;
+      transform: translate(-50%, 0);
+    }
   </style>
 </head>
 <body>
   <div class="aura-backdrop"></div>
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <div class="app-shell">
     <!-- Compact Header + API Health Pill -->
@@ -943,7 +902,7 @@
         <h1 class="brand-title">ClipCloud Studio</h1>
         <div class="brand-sub">
           <span class="brand-dot"></span>
-          <span id="headerSubtitle">v3.5 Unified · Mode Viral Aktif</span>
+          <span id="headerSubtitle">v3.6 Clean · Mode Viral Aktif</span>
         </div>
       </div>
       <button id="healthPill" class="health-pill spring-tap" type="button" onclick="refreshHealth(true)">
@@ -990,33 +949,38 @@
             <span>Link Video / Drive / Docs</span>
             <span id="platformBadge" class="platform-badge">YouTube</span>
           </div>
-          <button class="paste-btn spring-tap" type="button" onclick="pasteFromClipboard()">Paste</button>
+          <button class="pill-action-btn spring-tap" type="button" onclick="pasteFromClipboard()">Paste</button>
         </div>
         <input id="sourceUrlInput" class="field-input" type="url" inputmode="url"
                placeholder="https://youtube.com/watch?v=... atau link Drive/Docs/TikTok" />
         <input id="briefInput" class="field-input brief-mini" type="text"
-               placeholder="Brief opsional: Wajib @brand #promo (durasi 15-45 detik)..." />
+               placeholder="Brief opsional: Wajib @brand #promo (durasi 15-45 dtk)..." />
       </div>
 
       <!-- Core Controls + Live 9:16 Mini Preview -->
       <div class="studio-split">
         <div class="card core-card">
-          <div class="sec-label" style="margin-bottom:2px"><span>Kontrol Inti</span></div>
+          <div class="sec-label" style="margin-bottom:0"><span>Kontrol Inti</span></div>
           <div class="seg-2">
             <button id="modeMultiBtn" class="chip-btn spring-tap active" type="button" onclick="setPipelineMode('multi_clip')">Multi-Clip</button>
             <button id="modeCampBtn" class="chip-btn spring-tap" type="button" onclick="setPipelineMode('both')">Campaign</button>
           </div>
           <button id="engineCycleBtn" class="engine-cycle spring-tap" type="button" onclick="cycleEngine()">
-            <span id="engineCycleText">Engine: HyperFrames Motion</span>
-            <span class="tag">Ganti</span>
+            <span class="engine-stack">
+              <span class="engine-kicker">ENGINE RENDER</span>
+              <span id="engineCycleText" class="engine-val">HyperFrames Motion</span>
+            </span>
+            <span class="engine-tag">Ganti</span>
           </button>
-          <div class="aura-row">
+          <div class="aura-scroll" aria-label="Mode AI">
             <button class="aura-chip spring-tap active" data-aimode="viral" type="button" onclick="setAiMode('viral')">Viral</button>
             <button class="aura-chip spring-tap" data-aimode="edukasi" type="button" onclick="setAiMode('edukasi')">Edukasi</button>
             <button class="aura-chip spring-tap" data-aimode="podcast" type="button" onclick="setAiMode('podcast')">Podcast</button>
+            <button class="aura-chip spring-tap" data-aimode="lucu" type="button" onclick="setAiMode('lucu')">Lucu</button>
+            <button class="aura-chip spring-tap" data-aimode="sinematik" type="button" onclick="setAiMode('sinematik')">Sinematik</button>
           </div>
           <div class="core-summary">
-            <span id="coreSummaryText">5 Klip · 35-65s · ~2.5 mnt</span>
+            <span id="coreSummaryText" class="core-metric">5 Klip · ~2.7m</span>
             <span class="mini-step-group">
               <button class="mini-step spring-tap" type="button" onclick="stepClips(-1)" aria-label="Kurangi klip">-</button>
               <button class="mini-step spring-tap" type="button" onclick="stepClips(1)" aria-label="Tambah klip">+</button>
@@ -1046,20 +1010,20 @@
       </button>
     </section>
 
-    <!-- TAB 2: PRESET -->
+    <!-- TAB 2: PRESET (60-30-10 Calm Restraint) -->
     <section id="tab-preset" class="tab-panel">
-      <div class="sec-label"><span>Creative Direction Archetypes (v3.5)</span></div>
+      <div class="sec-label"><span>Creative Direction Archetypes (60-30-10 Calm)</span></div>
       <div id="presetList"></div>
     </section>
 
-    <!-- TAB 3: HASIL & QUICK EDIT -->
+    <!-- TAB 3: HASIL & QUICK EDIT (SWR Cached) -->
     <section id="tab-hasil" class="tab-panel">
       <div class="top-header" style="margin-bottom:10px">
         <div>
           <div style="font-size:15px;font-weight:800">Riwayat &amp; Quick Edit</div>
           <div style="font-size:11px;color:var(--text-secondary)">Sinkron Telegram Bot + Omalauncher HP</div>
         </div>
-        <button class="paste-btn spring-tap" type="button" onclick="loadRuns(true)">Sync: ALL</button>
+        <button class="pill-action-btn spring-tap" type="button" onclick="loadRuns(true)">Sync: ALL</button>
       </div>
       <div id="runsContainer"></div>
     </section>
@@ -1067,21 +1031,33 @@
     <!-- TAB 4: SETUP -->
     <section id="tab-setup" class="tab-panel">
       <div class="card">
-        <div class="sec-label"><span>Kesehatan Bridge &amp; Cloud Runner</span></div>
+        <div class="sec-label">
+          <span>Kesehatan Bridge &amp; Cloud Runner</span>
+          <span id="latencyBadge" class="qa-badge info" style="text-transform:none;letter-spacing:0">Cek ms</span>
+        </div>
         <div id="setupChecklist">
           <div class="setup-row"><span>Memeriksa status API...</span><span class="qa-badge info">Cek</span></div>
         </div>
       </div>
       <div class="card">
-        <div class="sec-label"><span>Open Webhook API (/api/dispatch)</span></div>
-        <div class="code-box" id="webhookSnippet">POST https://media-batch-studio-bridge.bennyzxhg.workers.dev/api/dispatch
-Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
-{"source_url":"https://youtu.be/...","mode":"multi_clip","render_engine":"hyperframes","export_editable":true}</div>
+        <div class="sec-label">
+          <span>Open Webhook API (/api/dispatch)</span>
+          <button class="pill-action-btn spring-tap" type="button" onclick="copyWebhookCurl()">Copy cURL</button>
+        </div>
+        <pre class="code-box" id="webhookSnippet">POST https://media-batch-studio-bridge.bennyzxhg.workers.dev/api/dispatch
+Authorization: Bearer &lt;SECRET&gt;
+{
+  "source_url": "https://youtu.be/...",
+  "mode": "multi_clip",
+  "render_engine": "hyperframes",
+  "export_editable": true
+}</pre>
       </div>
       <div class="card">
         <div class="sec-label"><span>Optimasi Kecepatan (Opsional Secrets)</span></div>
-        <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">
           • <b>GROQ_API_KEY</b>: Transkripsi VOD panjang 10x lebih cepat via Whisper Large-v3-Turbo.<br/>
+          • <b>GEMINI_API_KEY</b>: AI Director gratis &amp; fallback otomatis.<br/>
           • <b>YT_COOKIES</b>: Akses video YouTube/IG/TikTok berbatas login.<br/>
           • <b>PEXELS_API_KEY</b>: B-Roll portrait tambahan selain Pixabay &amp; Openverse CC0.
         </div>
@@ -1089,7 +1065,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
     </section>
   </div>
 
-  <!-- Web Fallback Sticky CTA (automatically hidden inside Telegram WebApp where MainButton takes over) -->
+  <!-- Web Fallback Sticky CTA (Hidden inside Telegram WebApp where Native MainButton takes over) -->
   <div class="web-cta-dock">
     <button id="webMainCta" class="web-cta-btn spring-tap" type="button" onclick="submitGenerate()">
       <span id="webCtaTitle" class="web-cta-main">MULAI GENERATE (5 KLIP)</span>
@@ -1097,9 +1073,10 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
     </button>
   </div>
 
-  <!-- STUDIO TUNING DRAWER -->
+  <!-- STUDIO TUNING DRAWER (Grab Handle + Scroll Body + Sticky Safe-Area Footer) -->
   <div id="tuningDrawer" class="sheet-backdrop" onclick="if(event.target===this) closeActiveModal()">
     <div class="sheet-panel">
+      <div class="sheet-grab"></div>
       <div class="sheet-head">
         <div>
           <h2 class="sheet-title">Studio Tuning Drawer</h2>
@@ -1108,128 +1085,141 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         <button class="sheet-close spring-tap" type="button" onclick="closeActiveModal()" aria-label="Tutup">✕</button>
       </div>
 
-      <div class="sec-label"><span>Framing &amp; Crop 9:16 (Wireframe)</span></div>
-      <div class="visual-grid-3">
-        <button class="visual-card spring-tap active" data-framing="auto_asd" type="button" onclick="setFraming('auto_asd')">
-          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
-            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
-            <circle cx="17" cy="19" r="5.5" fill="currentColor" opacity="0.9"/>
-            <path d="M9 36c0-4.4 3.6-8 8-8s8 3.6 8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          </svg>
-          <span class="visual-card-label">Auto ASD 9:16</span>
-        </button>
-        <button class="visual-card spring-tap" data-framing="split_screen" type="button" onclick="setFraming('split_screen')">
-          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
-            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
-            <line x1="3" y1="26" x2="31" y2="26" stroke="currentColor" stroke-width="1.6"/>
-            <circle cx="17" cy="14" r="4" fill="currentColor" opacity="0.85"/>
-            <circle cx="17" cy="38" r="4" fill="currentColor" opacity="0.85"/>
-          </svg>
-          <span class="visual-card-label">Split 50:50</span>
-        </button>
-        <button class="visual-card spring-tap" data-framing="blur_fit" type="button" onclick="setFraming('blur_fit')">
-          <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
-            <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.45"/>
-            <rect x="5" y="17" width="24" height="18" rx="3" fill="currentColor" opacity="0.88"/>
-          </svg>
-          <span class="visual-card-label">Blur Fit 9:16</span>
-        </button>
+      <div class="sheet-body">
+        <div class="sec-label"><span>Framing &amp; Crop 9:16 (Wireframe)</span></div>
+        <div class="visual-grid-3">
+          <button class="visual-card spring-tap active" data-framing="auto_asd" type="button" onclick="setFraming('auto_asd')">
+            <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+              <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
+              <circle cx="17" cy="19" r="5.5" fill="currentColor" opacity="0.9"/>
+              <path d="M9 36c0-4.4 3.6-8 8-8s8 3.6 8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <span class="visual-card-label">Auto ASD 9:16</span>
+          </button>
+          <button class="visual-card spring-tap" data-framing="split_screen" type="button" onclick="setFraming('split_screen')">
+            <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+              <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.6"/>
+              <line x1="3" y1="26" x2="31" y2="26" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="17" cy="14" r="4" fill="currentColor" opacity="0.85"/>
+              <circle cx="17" cy="38" r="4" fill="currentColor" opacity="0.85"/>
+            </svg>
+            <span class="visual-card-label">Split 50:50</span>
+          </button>
+          <button class="visual-card spring-tap" data-framing="blur_fit" type="button" onclick="setFraming('blur_fit')">
+            <svg width="34" height="52" viewBox="0 0 34 52" fill="none">
+              <rect x="2" y="2" width="30" height="48" rx="6" stroke="currentColor" stroke-width="1.8" opacity="0.45"/>
+              <rect x="5" y="17" width="24" height="18" rx="3" fill="currentColor" opacity="0.88"/>
+            </svg>
+            <span class="visual-card-label">Blur Fit 9:16</span>
+          </button>
+        </div>
+
+        <div class="sec-label"><span>Gaya Subtitle (Live Typography)</span></div>
+        <div class="visual-grid-3">
+          <button class="visual-card spring-tap active" data-sub="editorial" type="button" onclick="setSubtitle('editorial')">
+            <span class="typo-sample ed">PILIH AMAN</span>
+            <span class="visual-card-label">Editorial 2026</span>
+          </button>
+          <button class="visual-card spring-tap" data-sub="karaoke" type="button" onclick="setSubtitle('karaoke')">
+            <span class="typo-sample kar">KARAOKE</span>
+            <span class="visual-card-label">Karaoke Pop</span>
+          </button>
+          <button class="visual-card spring-tap" data-sub="clean_box" type="button" onclick="setSubtitle('clean_box')">
+            <span class="typo-sample box">Clean Box</span>
+            <span class="visual-card-label">Clean Box</span>
+          </button>
+        </div>
+
+        <div class="sec-label"><span>Intensitas Motion Graphics</span></div>
+        <div class="seg-3">
+          <button class="chip-btn spring-tap" data-motion="off" type="button" onclick="setMotion('off')">Motion Off</button>
+          <button class="chip-btn spring-tap" data-motion="clean" type="button" onclick="setMotion('clean')">Motion Clean</button>
+          <button class="chip-btn spring-tap active" data-motion="dynamic" type="button" onclick="setMotion('dynamic')">Dynamic Pro</button>
+        </div>
+
+        <div class="sec-label"><span>Durasi &amp; Mode AI Tambahan</span></div>
+        <div class="seg-3" style="margin-bottom:8px">
+          <button class="chip-btn spring-tap" data-dur="short" type="button" onclick="setDuration('short')">Short 15-40s</button>
+          <button class="chip-btn spring-tap active" data-dur="standard" type="button" onclick="setDuration('standard')">Std 35-65s</button>
+          <button class="chip-btn spring-tap" data-dur="long" type="button" onclick="setDuration('long')">Long 55-90s</button>
+        </div>
+        <div class="seg-2" style="margin-bottom:14px">
+          <button class="chip-btn spring-tap" data-aimode-extra="lucu" type="button" onclick="setAiMode('lucu')">Mode Lucu</button>
+          <button class="chip-btn spring-tap" data-aimode-extra="sinematik" type="button" onclick="setAiMode('sinematik')">Mode Sinematik</button>
+        </div>
+
+        <div class="sec-label"><span>Fitur Pro &amp; Open Studio</span></div>
+        <div class="toggle-grid">
+          <button class="toggle-card spring-tap active" data-toggle="broll_enabled" type="button" onclick="toggleBool('broll_enabled')">
+            <div><div class="toggle-title">B-Roll + SFX</div><div class="toggle-sub">Pixabay + Openverse</div></div>
+            <span class="switch-pill"></span>
+          </button>
+          <button class="toggle-card spring-tap active" data-toggle="export_editable" type="button" onclick="toggleBool('export_editable')">
+            <div><div class="toggle-title">Export Open ZIP</div><div class="toggle-sub">Editable HyperFrames</div></div>
+            <span class="switch-pill"></span>
+          </button>
+          <button class="toggle-card spring-tap active" data-toggle="dead_air_cut" type="button" onclick="toggleBool('dead_air_cut')">
+            <div><div class="toggle-title">Dead-Air Cut</div><div class="toggle-sub">auto-editor 0.15s</div></div>
+            <span class="switch-pill"></span>
+          </button>
+          <button class="toggle-card spring-tap" data-toggle="auto_publish" type="button" onclick="toggleBool('auto_publish')">
+            <div><div class="toggle-title">Auto-Publish</div><div class="toggle-sub">IG / Threads / TikTok</div></div>
+            <span class="switch-pill"></span>
+          </button>
+        </div>
       </div>
 
-      <div class="sec-label"><span>Gaya Subtitle (Live Typography)</span></div>
-      <div class="visual-grid-3">
-        <button class="visual-card spring-tap active" data-sub="editorial" type="button" onclick="setSubtitle('editorial')">
-          <span class="typo-sample ed">PILIH AMAN</span>
-          <span class="visual-card-label">Editorial 2026</span>
-        </button>
-        <button class="visual-card spring-tap" data-sub="karaoke" type="button" onclick="setSubtitle('karaoke')">
-          <span class="typo-sample kar">KARAOKE</span>
-          <span class="visual-card-label">Karaoke Pop</span>
-        </button>
-        <button class="visual-card spring-tap" data-sub="clean_box" type="button" onclick="setSubtitle('clean_box')">
-          <span class="typo-sample box">Clean Box</span>
-          <span class="visual-card-label">Clean Box</span>
-        </button>
+      <div class="sheet-footer">
+        <button class="sheet-apply-btn spring-tap" type="button" onclick="closeActiveModal()">TERAPKAN PENGATURAN STUDIO</button>
       </div>
-
-      <div class="sec-label"><span>Intensitas Motion Graphics</span></div>
-      <div class="seg-3">
-        <button class="chip-btn spring-tap" data-motion="off" type="button" onclick="setMotion('off')">Motion Off</button>
-        <button class="chip-btn spring-tap" data-motion="clean" type="button" onclick="setMotion('clean')">Motion Clean</button>
-        <button class="chip-btn spring-tap active" data-motion="dynamic" type="button" onclick="setMotion('dynamic')">Dynamic Pro</button>
-      </div>
-
-      <div class="sec-label"><span>Durasi &amp; Mode AI Lengkap</span></div>
-      <div class="seg-3" style="margin-bottom:8px">
-        <button class="chip-btn spring-tap" data-dur="short" type="button" onclick="setDuration('short')">Short 15-40s</button>
-        <button class="chip-btn spring-tap active" data-dur="standard" type="button" onclick="setDuration('standard')">Std 35-65s</button>
-        <button class="chip-btn spring-tap" data-dur="long" type="button" onclick="setDuration('long')">Long 55-90s</button>
-      </div>
-      <div class="seg-2" style="margin-bottom:14px">
-        <button class="chip-btn spring-tap" data-aimode-extra="lucu" type="button" onclick="setAiMode('lucu')">Mode Lucu</button>
-        <button class="chip-btn spring-tap" data-aimode-extra="sinematik" type="button" onclick="setAiMode('sinematik')">Mode Sinematik</button>
-      </div>
-
-      <div class="sec-label"><span>Fitur Pro &amp; Open Studio</span></div>
-      <div class="toggle-grid">
-        <button class="toggle-card spring-tap active" data-toggle="broll_enabled" type="button" onclick="toggleBool('broll_enabled')">
-          <div><div class="toggle-title">B-Roll + SFX</div><div class="toggle-sub">Pixabay + Openverse</div></div>
-          <span class="switch-pill"></span>
-        </button>
-        <button class="toggle-card spring-tap active" data-toggle="export_editable" type="button" onclick="toggleBool('export_editable')">
-          <div><div class="toggle-title">Export Open ZIP</div><div class="toggle-sub">Editable HyperFrames</div></div>
-          <span class="switch-pill"></span>
-        </button>
-        <button class="toggle-card spring-tap active" data-toggle="dead_air_cut" type="button" onclick="toggleBool('dead_air_cut')">
-          <div><div class="toggle-title">Dead-Air Cut</div><div class="toggle-sub">auto-editor 0.15s</div></div>
-          <span class="switch-pill"></span>
-        </button>
-        <button class="toggle-card spring-tap" data-toggle="auto_publish" type="button" onclick="toggleBool('auto_publish')">
-          <div><div class="toggle-title">Auto-Publish</div><div class="toggle-sub">IG / Threads / TikTok</div></div>
-          <span class="switch-pill"></span>
-        </button>
-      </div>
-
-      <button class="sheet-apply-btn spring-tap" type="button" onclick="closeActiveModal()">TERAPKAN PENGATURAN STUDIO</button>
     </div>
   </div>
 
   <!-- QUICK EDIT MODAL (plan.json Override) -->
   <div id="quickEditModal" class="sheet-backdrop" onclick="if(event.target===this) closeActiveModal()">
     <div class="sheet-panel">
+      <div class="sheet-grab"></div>
       <div class="sheet-head">
         <div>
           <h2 class="sheet-title" id="qeTitle">Quick Edit (plan.json)</h2>
-          <div class="sheet-sub">Override Hook, koreksi typo subtitle &amp; gaya tanpa tunggu ulang AI</div>
+          <div class="sheet-sub">Override Hook, koreksi typo subtitle &amp; gaya tanpa ulang AI</div>
         </div>
         <button class="sheet-close spring-tap" type="button" onclick="closeActiveModal()" aria-label="Tutup">✕</button>
       </div>
 
-      <div class="sec-label"><span>URL Video Sumber</span></div>
-      <input id="qeSourceUrl" class="field-input" style="margin-bottom:11px" placeholder="https://..." />
+      <div class="sheet-body">
+        <div class="sec-label"><span>URL Video Sumber</span></div>
+        <input id="qeSourceUrl" class="field-input" style="margin-bottom:11px" placeholder="https://..." />
 
-      <div class="sec-label"><span>Teks Hook Pembuka (0:00 - 0:03)</span></div>
-      <input id="qeHookInput" class="field-input" style="margin-bottom:11px" placeholder="BOXER VS SEGITIGA? INI KATA DOKTER!" />
+        <div class="sec-label"><span>Teks Hook Pembuka (0:00 - 0:03)</span></div>
+        <input id="qeHookInput" class="field-input" style="margin-bottom:11px" placeholder="BOXER VS SEGITIGA? INI KATA DOKTER!" />
 
-      <div class="sec-label"><span>Koreksi Subtitle (Auto-Fix Typo)</span></div>
-      <textarea id="qeTypoInput" class="field-textarea" rows="3" style="margin-bottom:11px"
-                placeholder="BERITABEL -> BREATHABLE&#10;RENTAK -> RENTAN"></textarea>
+        <div class="sec-label"><span>Koreksi Subtitle (Auto-Fix Typo)</span></div>
+        <textarea id="qeTypoInput" class="field-textarea" rows="3" style="margin-bottom:11px"
+                  placeholder="BERITABEL -> BREATHABLE&#10;RENTAK -> RENTAN"></textarea>
 
-      <div class="sec-label"><span>Override Gaya &amp; Motion</span></div>
-      <div class="seg-2" style="margin-bottom:14px">
-        <button id="qeSubCycleBtn" class="chip-btn spring-tap active" type="button" onclick="cycleQeSubtitle()">Editorial 2026</button>
-        <button id="qeMotionCycleBtn" class="chip-btn spring-tap" type="button" onclick="cycleQeMotion()">Motion: Dynamic</button>
+        <div class="sec-label"><span>Override Gaya &amp; Motion</span></div>
+        <div class="seg-2">
+          <button id="qeSubCycleBtn" class="chip-btn spring-tap active" type="button" onclick="cycleQeSubtitle()">Editorial 2026</button>
+          <button id="qeMotionCycleBtn" class="chip-btn spring-tap" type="button" onclick="cycleQeMotion()">Motion: Dynamic</button>
+        </div>
       </div>
 
-      <button id="qeSubmitBtn" class="sheet-apply-btn spring-tap" type="button" onclick="submitQuickEdit()">
-        RE-RENDER KLIP (SKIP AI &amp; STT)
-      </button>
+      <div class="sheet-footer">
+        <button id="qeSubmitBtn" class="sheet-apply-btn spring-tap" type="button" onclick="submitQuickEdit()">
+          RE-RENDER KLIP (SKIP AI &amp; STT)
+        </button>
+      </div>
     </div>
   </div>
 
   <script>
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     const IN_TG = Boolean(tg && tg.initData && tg.initData.length > 0);
+    const hasTgVer = (v) => Boolean(tg && typeof tg.isVersionAtLeast === "function" && tg.isVersionAtLeast(v));
+
+    const CLOUD_PRESET_KEY = "clipcloud_v36_preset";
+    const RUNS_CACHE_KEY = "clipcloud_v36_runs_swr";
 
     const AURA_MAP = {
       viral:     { hex: "#f59e0b", rgb: "245, 158, 11", ink: "#070a12", label: "Mode Viral Aktif" },
@@ -1245,54 +1235,58 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         framing: "auto_asd", subtitle_style: "editorial", motion_level: "dynamic",
         max_clips: 5, duration_preset: "standard", broll_enabled: true,
         dead_air_cut: true, export_editable: true, auto_publish: false,
+        activeArchetype: "kinetic_ugc_hybrid",
       },
       edukasi_vox: {
         pipeline_mode: "multi_clip", render_engine: "hyperframes", ai_mode: "edukasi",
         framing: "auto_asd", subtitle_style: "editorial", motion_level: "clean",
         max_clips: 3, duration_preset: "standard", broll_enabled: true,
         dead_air_cut: true, export_editable: true, auto_publish: false,
+        activeArchetype: "clean_editorial_minimal",
       },
       ugc_campaign: {
         pipeline_mode: "both", render_engine: "auto", ai_mode: "podcast",
         framing: "auto_asd", subtitle_style: "karaoke", motion_level: "dynamic",
         max_clips: 1, duration_preset: "short", broll_enabled: true,
         dead_air_cut: true, export_editable: false, auto_publish: true,
+        activeArchetype: "product_spec_commercial",
       },
       sinematik_reel: {
         pipeline_mode: "clip", render_engine: "hyperframes", ai_mode: "sinematik",
         framing: "blur_fit", subtitle_style: "clean_box", motion_level: "dynamic",
         max_clips: 1, duration_preset: "standard", broll_enabled: true,
         dead_air_cut: true, export_editable: true, auto_publish: false,
+        activeArchetype: "documentary_calm",
       },
     };
 
     const ARCHETYPE_PRESETS = [
       {
-        id: "clean_editorial_minimal", name: "Clean Editorial Minimal",
+        id: "clean_editorial_minimal", name: "Clean Editorial Minimal", shortName: "Clean Editorial",
         desc: "Skincare, fashion & brand mewah — pacing tenang 3.0s, B-Roll PiP 4:5.",
         swatches: ["#0F172A", "#F8FAFC", "#38BDF8"],
         apply: { ai_mode: "edukasi", render_engine: "hyperframes", framing: "auto_asd", subtitle_style: "editorial", motion_level: "clean" },
       },
       {
-        id: "kinetic_ugc_hybrid", name: "Kinetic UGC Hybrid",
+        id: "kinetic_ugc_hybrid", name: "Kinetic UGC Hybrid", shortName: "Kinetic UGC",
         desc: "Podcast viral & konten edukasi cepat — cut 2.1s, aksen kuning tegas.",
         swatches: ["#111827", "#F3F4F6", "#FACC15"],
         apply: { ai_mode: "viral", render_engine: "hyperframes", framing: "auto_asd", subtitle_style: "karaoke", motion_level: "dynamic" },
       },
       {
-        id: "documentary_calm", name: "Documentary Calm",
-        desc: "Storytelling, profil & dokumenter — lower-third halus, film grain 3%.",
+        id: "documentary_calm", name: "Documentary Calm", shortName: "Documentary",
+        desc: "Storytelling, profil & dokumenter — lower-third halus, grain 3%.",
         swatches: ["#1C1917", "#FAF7F2", "#D97706"],
         apply: { ai_mode: "sinematik", render_engine: "hyperframes", framing: "blur_fit", subtitle_style: "clean_box", motion_level: "clean" },
       },
       {
-        id: "product_spec_commercial", name: "Product Spec Commercial",
+        id: "product_spec_commercial", name: "Product Spec Commercial", shortName: "Product Spec",
         desc: "Review gadget / SPF / promo keranjang kuning — spec badge otomatis.",
         swatches: ["#09090B", "#27272A", "#10B981"],
         apply: { ai_mode: "edukasi", render_engine: "auto", framing: "auto_asd", subtitle_style: "editorial", motion_level: "dynamic" },
       },
       {
-        id: "split_screen_proof", name: "Split-Screen Proof",
+        id: "split_screen_proof", name: "Split-Screen Proof", shortName: "Split-Screen",
         desc: "Debat 2 pembicara atau demo before/after — layout 50:50 atas-bawah.",
         swatches: ["#111827", "#F3F4F6", "#14B8A6"],
         apply: { ai_mode: "podcast", render_engine: "auto", framing: "split_screen", subtitle_style: "karaoke", motion_level: "dynamic" },
@@ -1303,6 +1297,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       activeTab: "buat",
       activeModal: null,
       recipe: "podcast_viral",
+      activeArchetype: "kinetic_ugc_hybrid",
       pipeline_mode: "multi_clip",
       render_engine: "hyperframes",
       ai_mode: "viral",
@@ -1316,6 +1311,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       export_editable: true,
       auto_publish: false,
       submitting: false,
+      edgeLatencyMs: null,
       qeRunId: "",
       qeSubIdx: 0,
       qeMotionIdx: 2,
@@ -1334,7 +1330,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
 
     function haptic(type = "select") {
       try {
-        if (!tg || !tg.HapticFeedback) return;
+        if (!hasTgVer("6.1") || !tg.HapticFeedback) return;
         if (type === "select") tg.HapticFeedback.selectionChanged();
         else if (type === "light") tg.HapticFeedback.impactOccurred("light");
         else if (type === "medium") tg.HapticFeedback.impactOccurred("medium");
@@ -1349,13 +1345,109 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       el.textContent = msg;
       el.classList.add("show");
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
     }
 
     function apiHeaders() {
       const h = { "Content-Type": "application/json" };
       if (tg && tg.initData) h["X-Telegram-Init-Data"] = tg.initData;
       return h;
+    }
+
+    // CloudStorage + localStorage preset persistence
+    function persistPresetState() {
+      const snap = JSON.stringify({
+        recipe: state.recipe,
+        activeArchetype: state.activeArchetype,
+        pipeline_mode: state.pipeline_mode,
+        render_engine: state.render_engine,
+        ai_mode: state.ai_mode,
+        framing: state.framing,
+        subtitle_style: state.subtitle_style,
+        motion_level: state.motion_level,
+        max_clips: state.max_clips,
+        duration_preset: state.duration_preset,
+        broll_enabled: state.broll_enabled,
+        dead_air_cut: state.dead_air_cut,
+        export_editable: state.export_editable,
+        auto_publish: state.auto_publish,
+      });
+      try { localStorage.setItem(CLOUD_PRESET_KEY, snap); } catch {}
+      try {
+        if (hasTgVer("6.9") && tg.CloudStorage) {
+          tg.CloudStorage.setItem(CLOUD_PRESET_KEY, snap);
+        }
+      } catch {}
+    }
+
+    function restorePresetState() {
+      const applyRaw = (raw) => {
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            Object.assign(state, parsed);
+            syncAllControls(false);
+          }
+        } catch {}
+      };
+      try { applyRaw(localStorage.getItem(CLOUD_PRESET_KEY)); } catch {}
+      try {
+        if (hasTgVer("6.9") && tg.CloudStorage) {
+          tg.CloudStorage.getItem(CLOUD_PRESET_KEY, (err, val) => {
+            if (!err && val) applyRaw(val);
+          });
+        }
+      } catch {}
+    }
+
+    // SWR Cache helper (Telegram Bot API 8.0 DeviceStorage + sessionStorage)
+    function writeRunsCache(runs) {
+      const str = JSON.stringify({ ts: Date.now(), runs });
+      try { sessionStorage.setItem(RUNS_CACHE_KEY, str); } catch {}
+      try {
+        if (hasTgVer("8.0") && tg.DeviceStorage) {
+          tg.DeviceStorage.setItem(RUNS_CACHE_KEY, str);
+        }
+      } catch {}
+    }
+
+    function readRunsCache(cb) {
+      try {
+        const s = sessionStorage.getItem(RUNS_CACHE_KEY);
+        if (s) {
+          const parsed = JSON.parse(s);
+          if (Array.isArray(parsed?.runs) && parsed.runs.length) {
+            cb(parsed.runs);
+            return;
+          }
+        }
+      } catch {}
+      try {
+        if (hasTgVer("8.0") && tg.DeviceStorage) {
+          tg.DeviceStorage.getItem(RUNS_CACHE_KEY, (err, val) => {
+            if (!err && val) {
+              try {
+                const parsed = JSON.parse(val);
+                if (Array.isArray(parsed?.runs) && parsed.runs.length) cb(parsed.runs);
+              } catch {}
+            }
+          });
+        }
+      } catch {}
+    }
+
+    function updateHeaderSubtitle() {
+      const aura = AURA_MAP[state.ai_mode] || AURA_MAP.viral;
+      const el = document.getElementById("headerSubtitle");
+      if (state.activeTab === "preset") {
+        const arch = ARCHETYPE_PRESETS.find((x) => x.id === state.activeArchetype);
+        el.textContent = `v3.6 Clean · Preset Aktif: ${arch ? arch.shortName : "Custom"}`;
+      } else if (state.activeTab === "setup" && state.edgeLatencyMs !== null) {
+        el.textContent = `v3.6 Clean · Edge Latency ${state.edgeLatencyMs}ms`;
+      } else {
+        el.textContent = `v3.6 Clean · ${aura.label}`;
+      }
     }
 
     function applyAura() {
@@ -1365,7 +1457,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       root.setProperty("--accent-rgb", aura.rgb);
       root.setProperty("--accent-ink", aura.ink);
       root.setProperty("--border-active", `rgba(${aura.rgb}, 0.58)`);
-      document.getElementById("headerSubtitle").textContent = `v3.5 Unified · ${aura.label}`;
+      updateHeaderSubtitle();
       syncMainButton();
     }
 
@@ -1374,19 +1466,16 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       if (eng === "ffmpeg") return "FFmpeg Fast-Path";
       return "Hybrid Cerdas";
     }
-
     function framingDisplayName(f) {
       if (f === "split_screen") return "Split 50:50";
       if (f === "blur_fit") return "Blur Fit";
       return "Auto ASD";
     }
-
     function subtitleDisplayName(s) {
       if (s === "karaoke") return "Karaoke Pop";
       if (s === "clean_box") return "Clean Box";
       return "Editorial 2026";
     }
-
     function motionDisplayName(m) {
       if (m === "off") return "Off";
       if (m === "clean") return "Clean";
@@ -1434,11 +1523,11 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       subEl.textContent = state.subtitle_style === "clean_box" ? "Pilih Aman" : "PILIH AMAN!";
     }
 
-    function syncAllControls() {
+    function syncAllControls(shouldPersist = true) {
       applyAura();
       document.getElementById("modeMultiBtn").classList.toggle("active", state.pipeline_mode === "multi_clip" || state.pipeline_mode === "clip");
       document.getElementById("modeCampBtn").classList.toggle("active", state.pipeline_mode === "both" || state.pipeline_mode === "thread");
-      document.getElementById("engineCycleText").textContent = `Engine: ${engineDisplayName(state.render_engine)}`;
+      document.getElementById("engineCycleText").textContent = engineDisplayName(state.render_engine);
 
       document.querySelectorAll(".aura-chip").forEach((b) => {
         b.classList.toggle("active", b.dataset.aimode === state.ai_mode);
@@ -1465,15 +1554,16 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         c.classList.toggle("active", Boolean(state[c.dataset.toggle]));
       });
 
-      const durRange = state.duration_preset === "short" ? "15-40s" : state.duration_preset === "long" ? "55-90s" : "35-65s";
       const estMin = (state.render_engine === "ffmpeg" ? 1.0 : 1.6) + state.max_clips * 0.22;
-      document.getElementById("coreSummaryText").textContent = `${state.max_clips} Klip · ${durRange} · ~${estMin.toFixed(1)} mnt`;
+      document.getElementById("coreSummaryText").textContent = `${state.max_clips} Klip · ~${estMin.toFixed(1)}m`;
 
       document.getElementById("drawerSummaryText").textContent =
         `${framingDisplayName(state.framing)} · ${subtitleDisplayName(state.subtitle_style)} · ${motionDisplayName(state.motion_level)}${state.export_editable ? " · Open ZIP" : ""}`;
 
       renderLivePreview();
+      renderPresetsTab();
       syncMainButton();
+      if (shouldPersist) persistPresetState();
     }
 
     function syncMainButton() {
@@ -1508,6 +1598,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       document.getElementById("tabPillBg").style.transform = `translateX(${idx * 100}%)`;
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+      updateHeaderSubtitle();
       if (tabName === "hasil") loadRuns(false);
       if (tabName === "setup") refreshHealth(false);
       syncMainButton();
@@ -1530,19 +1621,13 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       syncAllControls();
     }
 
-    function setAiMode(mode) {
-      haptic("select");
-      state.ai_mode = mode;
-      syncAllControls();
-    }
-
+    function setAiMode(mode) { haptic("select"); state.ai_mode = mode; syncAllControls(); }
     function stepClips(delta) {
       haptic("select");
       state.max_clips = Math.max(1, Math.min(5, state.max_clips + delta));
       if (state.max_clips > 1 && state.pipeline_mode === "clip") state.pipeline_mode = "multi_clip";
       syncAllControls();
     }
-
     function setFraming(f) { haptic("select"); state.framing = f; state.recipe = ""; syncAllControls(); }
     function setSubtitle(s) { haptic("select"); state.subtitle_style = s; state.recipe = ""; syncAllControls(); }
     function setMotion(m) { haptic("select"); state.motion_level = m; state.recipe = ""; syncAllControls(); }
@@ -1563,7 +1648,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       haptic("light");
       state.activeModal = id;
       document.getElementById(id).classList.add("open");
-      if (IN_TG && tg.BackButton) tg.BackButton.show();
+      if (hasTgVer("6.1") && tg.BackButton) tg.BackButton.show();
       syncMainButton();
     }
 
@@ -1572,7 +1657,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       haptic("select");
       document.getElementById(state.activeModal).classList.remove("open");
       state.activeModal = null;
-      if (IN_TG && tg.BackButton) tg.BackButton.hide();
+      if (hasTgVer("6.1") && tg.BackButton) tg.BackButton.hide();
       syncMainButton();
     }
 
@@ -1603,6 +1688,17 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         }
       } catch {
         showToast("Tempel manual ke kolom link");
+      }
+    }
+
+    async function copyWebhookCurl() {
+      haptic("success");
+      const curlCmd = `curl -X POST "https://media-batch-studio-bridge.bennyzxhg.workers.dev/api/dispatch" \\\n  -H "Authorization: Bearer <SECRET>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"source_url":"https://youtu.be/...","mode":"multi_clip","render_engine":"hyperframes","export_editable":true}'`;
+      try {
+        await navigator.clipboard.writeText(curlCmd);
+        showToast("Perintah cURL Webhook disalin");
+      } catch {
+        showToast("Salin manual dari blok kode di bawah");
       }
     }
 
@@ -1648,9 +1744,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
           }),
         });
         const data = await resp.json().catch(() => ({}));
-        if (!resp.ok || !data.ok) {
-          throw new Error(data.error || `HTTP ${resp.status}`);
-        }
+        if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         haptic("success");
         showToast("🚀 Job dikirim ke Cloud Runner! Cek progress di chat & Tab Hasil");
         switchTab("hasil", 2);
@@ -1664,8 +1758,15 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
     }
 
     async function refreshHealth(showFeedback = false) {
+      const t0 = performance.now();
       try {
         const resp = await fetch("/api/health", { headers: apiHeaders() });
+        const ms = Math.max(1, Math.round(performance.now() - t0));
+        state.edgeLatencyMs = ms;
+        const latEl = document.getElementById("latencyBadge");
+        if (latEl) latEl.textContent = `${ms}ms`;
+        updateHeaderSubtitle();
+
         const data = await resp.json();
         const pill = document.getElementById("healthPill");
         const txt = document.getElementById("healthText");
@@ -1673,7 +1774,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
           txt.textContent = `API ${data.score || "3/3"} OK`;
           pill.classList.toggle("warn", !data.all_ready);
           renderSetupChecklist(data.checks || []);
-          if (showFeedback) { haptic("success"); showToast("Bridge & GitHub Actions siap"); }
+          if (showFeedback) { haptic("success"); showToast(`Bridge OK (${ms}ms)`); }
         } else {
           txt.textContent = "Auth Needed";
           pill.classList.add("warn");
@@ -1703,18 +1804,27 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
 
     function renderPresetsTab() {
       const box = document.getElementById("presetList");
-      box.innerHTML = ARCHETYPE_PRESETS.map((p) => `
-        <div class="card preset-item">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <div style="font-weight:800;font-size:13.5px">${escapeHtml(p.name)}</div>
-            <div class="swatch-row">
-              ${p.swatches.map((hex) => `<span class="swatch" style="background:${hex}"></span>`).join("")}
+      box.innerHTML = ARCHETYPE_PRESETS.map((p) => {
+        const isActive = p.id === state.activeArchetype;
+        return `
+          <div class="card offscreen-card preset-card ${isActive ? "is-active" : ""}">
+            <div class="preset-top">
+              <div class="preset-name-wrap">
+                <span style="font-weight:800;font-size:13.5px">${escapeHtml(p.name)}</span>
+                ${isActive ? `<span class="active-pill-tag">AKTIF ✓</span>` : ""}
+              </div>
+              <div class="swatch-row">
+                ${p.swatches.map((hex) => `<span class="swatch" style="background:${hex}"></span>`).join("")}
+              </div>
             </div>
+            <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(p.desc)}</div>
+            <button class="${isActive ? "preset-btn-active" : "preset-btn-calm"} spring-tap" type="button"
+                    onclick="applyArchetype('${p.id}')">
+              ${isActive ? "Sedang Digunakan · Buka di Tab Buat" : "Pilih Preset Ini"}
+            </button>
           </div>
-          <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(p.desc)}</div>
-          <button class="act-btn primary spring-tap" type="button" onclick="applyArchetype('${p.id}')">Gunakan Preset Ini</button>
-        </div>
-      `).join("");
+        `;
+      }).join("");
     }
 
     function applyArchetype(id) {
@@ -1722,60 +1832,80 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       if (!p) return;
       haptic("light");
       Object.assign(state, p.apply);
+      state.activeArchetype = id;
       state.recipe = "";
       syncAllControls();
       switchTab("buat", 0);
-      showToast(`Preset ${p.name} diterapkan`);
+      showToast(`Preset ${p.shortName} aktif`);
+    }
+
+    function renderRunsList(runs) {
+      const box = document.getElementById("runsContainer");
+      if (!runs.length) {
+        box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">Belum ada riwayat render. Mulai dari Tab Buat!</div>`;
+        return;
+      }
+      box.innerHTML = runs.map((r) => {
+        const isRunning = r.status === "queued" || r.status === "in_progress";
+        const isOk = r.status === "completed" && r.conclusion === "success";
+        const badgeHtml = isOk
+          ? `<span class="qa-badge">-14 LUFS OK</span><span class="qa-badge">Safe Zone OK</span><span class="qa-badge info">Artifact Siap</span>`
+          : isRunning
+            ? `<span class="qa-badge warn">⏳ ${escapeHtml(r.status.toUpperCase())}</span><span class="qa-badge info">${escapeHtml(r.source)}</span>`
+            : `<span class="qa-badge err">${escapeHtml((r.conclusion || r.status).toUpperCase())}</span>`;
+
+        return `
+          <div class="card offscreen-card">
+            <div class="run-head">
+              <div>
+                <div class="run-title">run_${escapeHtml(String(r.run_number))} · ${escapeHtml(r.title)}</div>
+                <div class="run-sub">Dipicu dari: ${escapeHtml(r.source)} · ${escapeHtml(r.time_label)}</div>
+              </div>
+            </div>
+            <div class="badge-row">${badgeHtml}</div>
+            <div class="run-actions">
+              <a class="act-btn ${isOk ? "primary" : ""} spring-tap" href="${escapeAttr(r.html_url)}" target="_blank" rel="noopener">Log &amp; Artifact</a>
+              ${isRunning
+                ? `<button class="act-btn danger spring-tap" type="button" onclick="cancelRun('${r.id}')">Batalkan Run</button>`
+                : `<button class="act-btn spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Quick Edit</button>`}
+              <button class="act-btn full spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Buka Quick Edit Hook &amp; Caption</button>
+            </div>
+          </div>
+        `;
+      }).join("");
     }
 
     async function loadRuns(manual = false) {
       const box = document.getElementById("runsContainer");
-      box.innerHTML = `<div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div>`;
+      let hadCache = false;
+      if (!manual) {
+        readRunsCache((cachedRuns) => {
+          hadCache = true;
+          renderRunsList(cachedRuns);
+        });
+      }
+      if (!hadCache) {
+        box.innerHTML = `<div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div>`;
+      }
       if (manual) haptic("light");
       try {
         const resp = await fetch("/api/runs", { headers: apiHeaders() });
         const data = await resp.json();
         if (!resp.ok || !data.ok) {
-          box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">
-            ${escapeHtml(data.error || "Buka Mini App melalui tombol Open di Telegram Bot untuk menyinkronkan riwayat.")}
-          </div>`;
+          if (!hadCache) {
+            box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">
+              ${escapeHtml(data.error || "Buka Mini App melalui tombol Open di Telegram Bot untuk menyinkronkan riwayat.")}
+            </div>`;
+          }
           return;
         }
         const runs = data.runs || [];
-        if (!runs.length) {
-          box.innerHTML = `<div class="card" style="text-align:center;color:var(--text-secondary)">Belum ada riwayat render. Mulai dari Tab Buat!</div>`;
-          return;
-        }
-        box.innerHTML = runs.map((r) => {
-          const isRunning = r.status === "queued" || r.status === "in_progress";
-          const isOk = r.status === "completed" && r.conclusion === "success";
-          const badgeHtml = isOk
-            ? `<span class="qa-badge">-14 LUFS OK</span><span class="qa-badge">Safe Zone OK</span><span class="qa-badge info">Artifact Siap</span>`
-            : isRunning
-              ? `<span class="qa-badge warn">⏳ ${escapeHtml(r.status.toUpperCase())}</span><span class="qa-badge info">${escapeHtml(r.source)}</span>`
-              : `<span class="qa-badge err">${escapeHtml((r.conclusion || r.status).toUpperCase())}</span>`;
-
-          return `
-            <div class="card">
-              <div class="run-head">
-                <div>
-                  <div class="run-title">run_${escapeHtml(String(r.run_number))} · ${escapeHtml(r.title)}</div>
-                  <div class="run-sub">Dipicu dari: ${escapeHtml(r.source)} · ${escapeHtml(r.time_label)}</div>
-                </div>
-              </div>
-              <div class="badge-row">${badgeHtml}</div>
-              <div class="run-actions">
-                <a class="act-btn ${isOk ? "primary" : ""} spring-tap" href="${escapeAttr(r.html_url)}" target="_blank" rel="noopener">Log &amp; Artifact</a>
-                ${isRunning
-                  ? `<button class="act-btn danger spring-tap" type="button" onclick="cancelRun('${r.id}')">Batalkan Run</button>`
-                  : `<button class="act-btn spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Quick Edit</button>`}
-                <button class="act-btn full spring-tap" type="button" onclick="openQuickEdit('${r.run_number}', '${escapeAttr(r.title)}')">Buka Quick Edit Hook &amp; Caption</button>
-              </div>
-            </div>
-          `;
-        }).join("");
+        writeRunsCache(runs);
+        renderRunsList(runs);
       } catch (err) {
-        box.innerHTML = `<div class="card" style="color:#fca5a5">Gagal memuat riwayat: ${escapeHtml(err.message)}</div>`;
+        if (!hadCache) {
+          box.innerHTML = `<div class="card" style="color:#fca5a5">Gagal memuat riwayat: ${escapeHtml(err.message)}</div>`;
+        }
       }
     }
 
@@ -1790,14 +1920,14 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         haptic("success");
         showToast("Run dibatalkan");
-        loadRuns(false);
+        loadRuns(true);
       } catch (err) {
         haptic("error");
         showToast(`Gagal batal: ${err.message}`);
       }
     }
 
-    function openQuickEdit(runNumber, title) {
+    function openQuickEdit(runNumber) {
       state.qeRunId = String(runNumber);
       document.getElementById("qeTitle").textContent = `Quick Edit (run_${runNumber} · plan.json)`;
       try {
@@ -1808,18 +1938,8 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       openDrawer("quickEditModal");
     }
 
-    function cycleQeSubtitle() {
-      haptic("select");
-      state.qeSubIdx = (state.qeSubIdx + 1) % SUB_OPTIONS.length;
-      syncQeButtons();
-    }
-
-    function cycleQeMotion() {
-      haptic("select");
-      state.qeMotionIdx = (state.qeMotionIdx + 1) % MOTION_OPTIONS.length;
-      syncQeButtons();
-    }
-
+    function cycleQeSubtitle() { haptic("select"); state.qeSubIdx = (state.qeSubIdx + 1) % SUB_OPTIONS.length; syncQeButtons(); }
+    function cycleQeMotion()   { haptic("select"); state.qeMotionIdx = (state.qeMotionIdx + 1) % MOTION_OPTIONS.length; syncQeButtons(); }
     function syncQeButtons() {
       document.getElementById("qeSubCycleBtn").textContent = SUB_OPTIONS[state.qeSubIdx].label;
       document.getElementById("qeMotionCycleBtn").textContent = MOTION_OPTIONS[state.qeMotionIdx].label;
@@ -1857,7 +1977,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
         haptic("success");
         closeActiveModal();
         showToast("⚡ Re-Render Quick Edit dikirim ke GitHub Actions!");
-        loadRuns(false);
+        loadRuns(true);
       } catch (err) {
         haptic("error");
         showToast(`Gagal Quick Edit: ${err.message}`);
@@ -1872,7 +1992,7 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
     }
     function escapeAttr(s) { return escapeHtml(s).replace(/'/g, ""); }
 
-    // Wire events & Telegram SDK lifecycle
+    // Wire events & Telegram Bot API 8.0 lifecycle
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.addEventListener("click", () => switchTab(b.dataset.tab, Number(b.dataset.idx)));
     });
@@ -1886,18 +2006,20 @@ Authorization: Bearer &lt;DISPATCH_SHARED_SECRET&gt;
       try {
         tg.ready();
         tg.expand();
-        tg.setHeaderColor("#070a12");
-        tg.setBackgroundColor("#070a12");
+        if (hasTgVer("6.1")) {
+          tg.setHeaderColor("#070a12");
+          tg.setBackgroundColor("#070a12");
+        }
         if (IN_TG) {
           document.body.classList.add("in-tg");
-          tg.MainButton.onClick(submitGenerate);
-          tg.BackButton.onClick(closeActiveModal);
+          if (tg.MainButton) tg.MainButton.onClick(submitGenerate);
+          if (hasTgVer("6.1") && tg.BackButton) tg.BackButton.onClick(closeActiveModal);
         }
       } catch {}
     }
 
-    renderPresetsTab();
-    syncAllControls();
+    restorePresetState();
+    syncAllControls(false);
     refreshHealth(false);
   </script>
 </body>

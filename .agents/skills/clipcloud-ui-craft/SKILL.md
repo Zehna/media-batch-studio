@@ -1,58 +1,26 @@
 ---
 name: clipcloud-ui-craft
-description: Visual design system, AMOLED 3-layer studio aesthetics, live 9:16 preview, micro-interactions, and progressive disclosure layout rules for ClipCloud Studio (Telegram Mini App & Omalauncher). Use whenever designing, styling, or upgrading any screen, card, chip, preview, or modal in ClipCloud Studio.
+description: Visual craft, 60-30-10 calm dark hierarchy, Telegram Bot API 8.0 safe-area layout, and 60fps mobile WebView performance rules for ClipCloud Studio Mini App. Use whenever building, refactoring, or auditing worker/miniapp.html or worker/index.js UI routes.
 ---
 
-# ClipCloud UI Craft Design System (v3.5)
+# ClipCloud UI Craft & 60fps Performance System (v3.6)
 
-## 1. Visual Identity & AMOLED 3-Layer Tokens
-Never use flat `#000000` backgrounds with harsh solid borders. Always layer 3 surfaces with hairline borders and top-edge inner highlights:
+## 1. AMOLED 3-Layer Tokens & 60-30-10 Calm Button Restraint
+- Canvas `#070a12` (60%), Card `#111726` / Elevated `#192234` (30%), Accent CTA `#f59e0b` (max 10%).
+- **Single-CTA Rule**: Never stack multiple full-width bright solid accent buttons on one screen (e.g., Tab Preset). Use secondary `#192234` + `1px solid rgba(255,255,255,0.10)` for inactive cards; reserve solid accent fill strictly for the ONE active preset or primary sticky `MainButton`.
+- Keep Control cards scannable: use 2-line stacked labels (`ENGINE RENDER` muted 10px + bold value 13px) and `white-space: nowrap; font-variant-numeric: tabular-nums;` for clip/duration metrics (`5 Klip · ~2.7m`).
 
-```css
-:root {
-  --bg-canvas: #070a12;
-  --bg-card: #111726;
-  --bg-elevated: #192234;
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-active: rgba(56, 189, 248, 0.55);
-  --inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --accent: #0ea5e9;
-  --success: #10b981;
-  --danger: #ef4444;
-  --radius-card: 14px;
-  --radius-chip: 10px;
-}
-```
+## 2. Telegram Bot API 8.0 Safe Area & Zero-Artifact Rules
+- Never size full-height shells with `100vh`. Use `min-height: var(--tg-viewport-stable-height, 100dvh);`.
+- Apply top/bottom safe padding:
+  - `padding-top: calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px) + 8px);`
+  - `padding-bottom: calc(var(--tg-safe-area-inset-bottom, 0px) + 88px);`
+- **Zero-Peek Toast**: Hidden `#toast` MUST set `opacity: 0; visibility: hidden; pointer-events: none; transform: translate(-50%, -120%);` so no rounded edge peeks under Telegram's header.
+- Guard SDK calls with `Telegram.WebApp.isVersionAtLeast(...)` and bind `BackButton` to close drawers.
+- Code blocks (`<pre>`) MUST use `white-space: pre; overflow-x: auto; word-break: normal;` (never `break-all`) with a 1-tap `Copy` button.
 
-### Dynamic Mode Aura Mapping
-Update `--accent` and top ambient radial glow (`opacity: 0.14`) whenever `ai_mode` changes:
-- `viral`: `#f59e0b` (Amber Gold)
-- `edukasi`: `#0ea5e9` (Sky Cyan)
-- `lucu`: `#eab308` (Warm Yellow)
-- `podcast`: `#14b8a6` (Studio Teal)
-- `sinematik`: `#8b5cf6` (Cinema Violet)
-
-## 2. Progressive Disclosure & Visual Selectors
-- Keep above-the-fold focused on:
-  1. Compact Header + API Health Pill
-  2. Horizontal Snap-Scroll 1-Tap Gradient Recipe Cards
-  3. Smart URL/Brief Input Card
-  4. Core Mode/Engine Switcher + Live 9:16 Mini-Preview
-  5. Collapsible Studio Tuning Drawer
-- Visual Selectors Over Plain Text:
-  - `framing` options MUST include minimalist inline SVG aspect wireframes (`Single 9:16`, `Split 50:50`, `Blur Fit`).
-  - `subtitle_style` options MUST render live typography samples (`"PILIH AMAN"`) using the preset's real weight, casing, and highlight color.
-- Enforce `tabular-nums` for percentages/timers and minimum `42px` thumb tap targets.
-
-## 3. Native Telegram Motion & Polish
-- Apply spring tap scale (`:active { transform: scale(0.97); }`, `200ms cubic-bezier(0.22, 1, 0.36, 1)`).
-- Use a sliding pill indicator for the 4-tab bar (`Buat | Preset | Hasil | Setup`) and shimmer skeleton loaders while fetching `GET /api/runs`.
-- Trigger `Telegram.WebApp.HapticFeedback.selectionChanged()` on chip taps, bind primary submit to sticky `Telegram.WebApp.MainButton`, and bind modal dismissal to `Telegram.WebApp.BackButton`.
-
-## 4. Forbidden Anti-Patterns
-- Monotonous flat gray chip walls without visual hierarchy or grouping.
-- Placing primary Generate CTA at the bottom of a long scroll instead of `MainButton`.
-- Mixing more than 2 accent colors on a single screen or dropping body contrast below `4.5:1`.
+## 3. 60fps Mobile WebView & Cloudflare Edge Performance Budget
+- Keep `worker/miniapp.html` single-file inline (<35 KB gzipped, zero external framework CDNs).
+- Animate ONLY `transform` and `opacity` (180–220ms `cubic-bezier(0.22,1,0.36,1)`). Never animate `height`, `width`, `margin`, or heavy `backdrop-filter: blur()` inside scrolling lists.
+- Apply `content-visibility: auto; contain-intrinsic-size: auto 160px;` to inactive tab panels and off-screen run cards.
+- In `worker/index.js`, serve `miniapp.html` with `ETag` + `Cache-Control: no-cache, must-revalidate` (returning HTTP `304` on match). Persist active preset in `Telegram.WebApp.CloudStorage` and render `/api/runs` via Stale-While-Revalidate cache in `DeviceStorage`/`sessionStorage`.
