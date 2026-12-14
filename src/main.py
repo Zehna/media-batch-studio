@@ -5,7 +5,9 @@ import argparse
 import logging
 import os
 import shutil
+import signal
 import sys
+import threading
 from pathlib import Path
 
 from src.director import direct_video_cues, transcribe_words
@@ -112,6 +114,16 @@ def run_pipeline(
     cur_stage = 0
     cur_pct = 15
 
+    def _on_sigterm(signum, frame):  # noqa: ARG001
+        tracker.fail(cur_stage, cur_pct, "Batas waktu runner tercapai / job dihentikan.")
+        raise KeyboardInterrupt("SIGTERM")
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
     # 1. Double validation of ALLOWED_TELEGRAM_CHAT_ID + optional HMAC
     if not skip_security:
         allowed_raw = os.getenv("ALLOWED_TELEGRAM_CHAT_ID", "")
@@ -165,8 +177,14 @@ def run_pipeline(
             info = probe_media(main_video)
             if info.has_audio:
                 cur_stage, cur_pct = 2, 46
-                tracker.update(cur_stage, cur_pct, detail="Transkripsi audio Whisper...", eta_hint="~1.5 menit")
-                words = transcribe_words(main_video)
+                eta_whisper = "~2 menit (scout VOD panjang)" if info.duration > 240 else "~1 menit"
+                detail_whisper = (
+                    f"Scout audio {int(info.duration // 60)}m (multi-window Whisper)..."
+                    if info.duration > 240
+                    else "Transkripsi audio Whisper..."
+                )
+                tracker.update(cur_stage, cur_pct, detail=detail_whisper, eta_hint=eta_whisper)
+                words = transcribe_words(main_video, total_duration=info.duration, workdir=workdir)
         elif rules.mode in {"clip", "both"}:
             raise FileNotFoundError(
                 "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
@@ -177,8 +195,12 @@ def run_pipeline(
             info = probe_media(main_video)
             cur_stage, cur_pct = 3, 55
             tracker.update(cur_stage, cur_pct, detail="AI Director menyusun cue sheet...", eta_hint="~1 menit")
-            scene_frames = detect_scene_cuts(main_video, threshold=27.0)
-            scene_times = [round(f / max(1.0, info.fps or 30.0), 2) for f in scene_frames]
+            # Avoid full-VOD pixel decode on multi-hour recordings; smart_crop inspects cut_segment after trim.
+            if info.duration <= 240.0:
+                scene_frames = detect_scene_cuts(main_video, threshold=27.0)
+                scene_times = [round(f / max(1.0, info.fps or 30.0), 2) for f in scene_frames]
+            else:
+                scene_times = []
             cue_sheet = direct_video_cues(
                 words, max(1.0, info.duration), rules, scene_times=scene_times
             )
@@ -416,6 +438,9 @@ def run_pipeline(
         tracker.fail(cur_stage, cur_pct, str(exc) or type(exc).__name__)
         raise
     finally:
+        tracker.stop_heartbeat()
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if not keep_workdir:
             cleanup_job_workdir(workdir)
 

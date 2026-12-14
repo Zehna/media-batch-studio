@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -57,6 +58,10 @@ class ProgressTracker:
         self.mode_label = mode_label
         self.start_ts = time.monotonic()
         self._last_text = ""
+        self._lock = threading.Lock()
+        self._hb_stop = threading.Event()
+        self._hb_thread: threading.Thread | None = None
+        self._state: tuple[int, int, str, str] = (0, 10, "", "")
 
     def format_card(
         self,
@@ -94,28 +99,60 @@ class ProgressTracker:
         elif done:
             lines.append(f"⏱️ Total waktu proses: {elapsed}")
         else:
-            eta_str = f" | Estimasi sisa: {eta_hint}" if eta_hint else ""
+            eta_str = f"\n⏳ Sisa estimasi: {eta_hint}" if eta_hint else ""
             lines.append(f"⏱️ Berjalan: {elapsed}{eta_str}")
         return "\n".join(lines)
 
     def _push(self, text: str) -> None:
-        if not self.enabled or text == self._last_text:
-            return
-        self._last_text = text
-        if self.message_id:
-            if edit_telegram_message(self.chat_id, self.message_id, text):
+        with self._lock:
+            if not self.enabled or text == self._last_text:
                 return
-        sent_id = send_telegram_message(self.chat_id, text, return_id=True)
-        if isinstance(sent_id, int):
-            self.message_id = sent_id
+            self._last_text = text
+            if self.message_id:
+                if edit_telegram_message(self.chat_id, self.message_id, text):
+                    return
+            sent_id = send_telegram_message(self.chat_id, text, return_id=True)
+            if isinstance(sent_id, int):
+                self.message_id = sent_id
+
+    def _ensure_heartbeat(self) -> None:
+        if not self.enabled or self._hb_thread is not None:
+            return
+        self._hb_stop.clear()
+
+        def _loop() -> None:
+            while not self._hb_stop.wait(25.0):
+                active_idx, pct, detail, eta_hint = self._state
+                self._push(
+                    self.format_card(
+                        active_idx=active_idx,
+                        pct=pct,
+                        detail=detail,
+                        eta_hint=eta_hint,
+                    )
+                )
+
+        t = threading.Thread(target=_loop, daemon=True, name="tg-progress-hb")
+        self._hb_thread = t
+        t.start()
+
+    def stop_heartbeat(self) -> None:
+        self._hb_stop.set()
+        if self._hb_thread is not None:
+            self._hb_thread.join(timeout=1.0)
+            self._hb_thread = None
 
     def update(self, active_idx: int, pct: int, detail: str = "", eta_hint: str = "") -> None:
+        self._state = (active_idx, pct, detail, eta_hint)
         self._push(self.format_card(active_idx=active_idx, pct=pct, detail=detail, eta_hint=eta_hint))
+        self._ensure_heartbeat()
 
     def finish(self) -> None:
+        self.stop_heartbeat()
         self._push(self.format_card(active_idx=len(PIPELINE_STAGES), pct=100, done=True))
 
     def fail(self, active_idx: int, pct: int, reason: str) -> None:
+        self.stop_heartbeat()
         self._push(
             self.format_card(
                 active_idx=active_idx,

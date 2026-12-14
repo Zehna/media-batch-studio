@@ -13,7 +13,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 from docx import Document
 
-from src.director import _extract_spec_callout, direct_video_cues, snap_to_word_boundaries
+from src.director import (
+    _extract_spec_callout,
+    _heuristic_director,
+    _select_scout_windows_from_rms,
+    direct_video_cues,
+    snap_to_word_boundaries,
+)
 from src.drive_loader import extract_drive_urls, extract_google_doc_id
 from src.editor.broll_fetcher import PreparedBRoll
 from src.editor.ffprobe_utils import measure_loudness, probe_media, run_ffmpeg
@@ -228,13 +234,54 @@ def test_progress_tracker_bar_and_formatting() -> None:
     card = tracker.format_card(active_idx=3, pct=55, detail="AI Director...", eta_hint="~1 menit")
     assert "[██████░░░░] 55%" in card or "[█████░░░░░] 55%" in card
     assert "✅ 1." in card
+    assert "Estimasi" not in card or "Sisa estimasi: ~1 menit" in card
     assert "⏳ 4." in card
     assert "⬜ 7." in card
-    assert "Estimasi sisa: ~1 menit" in card
+    assert "Sisa estimasi: ~1 menit" in card
 
     done_card = tracker.format_card(active_idx=7, pct=100, done=True)
     assert "[██████████] 100%" in done_card
     assert "Selesai" in done_card
+
+
+def test_long_vod_scouting_and_keyword_selection() -> None:
+    # Simulate 5.5 hours (19,672s) audio RMS with sparse speech spikes & verify <= 6 windows
+    total_dur = 19672.0
+    rms = [0.002] * int(total_dur)
+    # Active speech segments at t=10s, t=5400s, t=12000s, t=17000s
+    for base in (10, 5400, 12000, 17000):
+        for offset in range(60):
+            rms[base + offset] = 0.08 if offset % 2 == 0 else 0.01
+
+    windows = _select_scout_windows_from_rms(rms, total_dur)
+    assert 2 <= len(windows) <= 6
+    assert sum(dur for _, dur in windows) <= 360.0
+    assert windows[0][0] == 0.0
+
+    # Simulate scouted tokens from window 1 (generic) and window 2 at hour 3 (Kahf deo)
+    words = [
+        WordToken(word="Halo", start=5.0, end=5.4),
+        WordToken(word="semuanya", start=5.5, end=6.1),
+        WordToken(word="mulai", start=6.2, end=6.7),
+        WordToken(word="stream", start=6.8, end=7.3),
+        WordToken(word="Deodorant", start=12010.0, end=12010.6),
+        WordToken(word="Kahf", start=12010.7, end=12011.2),
+        WordToken(word="anti", start=12011.3, end=12011.7),
+        WordToken(word="bau", start=12011.8, end=12012.2),
+        WordToken(word="badan", start=12012.3, end=12012.8),
+        WordToken(word="ampuh", start=12012.9, end=12013.4),
+        WordToken(word="banget.", start=12013.5, end=12014.1),
+    ]
+    rules = CampaignRules(
+        min_duration_sec=3.0,
+        max_duration_sec=30.0,
+        required_hashtags=["#kahfdeo"],
+        campaign_summary="Campaign Kahf DEANKT Deodorant",
+    )
+    cue = _heuristic_director(words, total_dur, rules)
+    # Must isolate window 2 (~12010s) and NEVER span across 5s..12010s empty gap
+    assert cue.start_sec >= 12009.0
+    assert (cue.end_sec - cue.start_sec) <= 30.5
 
 
 def test_thread_generator_and_validator() -> None:

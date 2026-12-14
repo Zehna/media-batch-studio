@@ -16,7 +16,7 @@ permissions:
 jobs:
   process-campaign:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Mask Sensitive Dispatch Payload
@@ -98,11 +98,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pip-py311-
 
-      - name: Cache Faster-Whisper Model (small int8)
+      - name: Cache Faster-Whisper Model (tiny + small int8)
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: ${{ runner.os }}-whisper-small-int8-v1
+          key: ${{ runner.os }}-whisper-tiny-small-int8-v2
 
       - name: Install FFmpeg (with libass) & Python Dependencies
         run: |
@@ -123,13 +123,15 @@ jobs:
 
       - name: Pre-warm Faster-Whisper Cache
         run: |
-          python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
+          python -c "from faster_whisper import WhisperModel; WhisperModel('tiny', device='cpu', compute_type='int8'); WhisperModel('small', device='cpu', compute_type='int8')"
 
       - name: Run Serverless Auto-Clipper & Publisher
         env:
           JOB_WORKDIR: /tmp/job
           WHISPER_MODEL: small
+          WHISPER_SCOUT_MODEL: tiny
           WHISPER_COMPUTE_TYPE: int8
+          WHISPER_CPU_THREADS: "4"
           ALLOWED_TELEGRAM_CHAT_ID: ${{ secrets.ALLOWED_TELEGRAM_CHAT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           DISPATCH_SHARED_SECRET: ${{ secrets.DISPATCH_SHARED_SECRET }}

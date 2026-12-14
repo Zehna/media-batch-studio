@@ -4,8 +4,13 @@ from __future__ import annotations
 import logging
 import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
+import numpy as np
+
+from src.editor.ffprobe_utils import probe_media
 from src.models import BRollCue, CampaignRules, DirectorCueSheet, SfxCue, WordToken, ZoomCue
 from src.security import REDACTOR
 from src.style_presets import ARCHETYPES, PALETTES, select_archetype_from_context
@@ -32,7 +37,8 @@ def _get_whisper_model(size: str, ctype: str):
         return _WHISPER_CACHE[key]
     from faster_whisper import WhisperModel
 
-    threads = max(1, int(os.getenv("WHISPER_CPU_THREADS", "2")))
+    default_threads = str(min(4, os.cpu_count() or 2))
+    threads = max(1, int(os.getenv("WHISPER_CPU_THREADS", default_threads)))
     try:
         model = WhisperModel(
             size, device="cpu", compute_type=ctype, cpu_threads=threads, local_files_only=True
@@ -43,19 +49,107 @@ def _get_whisper_model(size: str, ctype: str):
     return model
 
 
-def transcribe_words(
-    media_path: Path,
-    model_size: str | None = None,
-    compute_type: str | None = None,
-    language: str | None = None,
-) -> list[WordToken]:
-    """Run faster-whisper with word-level timestamps on CPU (int8)."""
-    size = model_size or os.getenv("WHISPER_MODEL", "small")
-    ctype = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-    model = _get_whisper_model(size, ctype)
-    segments, _ = model.transcribe(
+def _scan_audio_rms_1hz(media_path: Path) -> list[float]:
+    """Stream mono 2 kHz audio via FFmpeg in 1-second chunks (<10 MB RAM even for 6h VODs)."""
+    sr = 2000
+    chunk_bytes = sr * 2  # 1 second of 16-bit mono PCM
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
         str(media_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    rms: list[float] = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    try:
+        while True:
+            buf = proc.stdout.read(chunk_bytes)
+            if not buf or len(buf) < 2:
+                break
+            usable = len(buf) - (len(buf) % 2)
+            samples = np.frombuffer(buf[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+            rms.append(float(np.sqrt(np.mean(samples ** 2))) if samples.size else 0.0)
+    finally:
+        proc.stdout.close()
+        proc.wait(timeout=30)
+    return rms
+
+
+def _select_scout_windows_from_rms(
+    rms_1hz: list[float],
+    total_duration: float,
+    max_scan_total_sec: float = 360.0,
+    window_sec: float = 60.0,
+) -> list[tuple[float, float]]:
+    """
+    Pick up to 6 diverse high-speech-dynamics windows totaling <= 6 min across multi-hour VODs,
+    avoiding scanning hours of dead air / BRB screens on CPU runners.
+    """
+    if total_duration <= 240.0:
+        return [(0.0, total_duration)]
+
+    win_len = max(20, int(window_sec))
+    max_windows = max(2, int(max_scan_total_sec // win_len))
+    n = len(rms_1hz) if rms_1hz else int(total_duration)
+    if n < win_len:
+        return [(0.0, min(total_duration, float(win_len)))]
+
+    scored: list[tuple[float, int]] = []
+    for start in range(0, max(1, n - win_len + 1), win_len):
+        sl = rms_1hz[start : start + win_len] if rms_1hz else [0.1] * win_len
+        arr = np.asarray(sl, dtype=np.float32)
+        active = float(np.mean(arr > 0.015))
+        std = float(np.std(arr))
+        p85 = float(np.percentile(arr, 85))
+        # Reward spoken dynamics (variance + presence) and penalize pure silence / flat tone
+        score = active * (0.35 + 0.65 * min(1.0, std * 8.0)) * min(1.5, p85 * 5.0 + 0.1)
+        scored.append((score, start))
+
+    chosen_starts: list[int] = [0]  # always inspect opening hook
+    buckets = max(1, max_windows - 1)
+    bucket_size = max(1, len(scored) // buckets)
+    for b_idx in range(buckets):
+        b_slice = scored[b_idx * bucket_size : (b_idx + 1) * bucket_size if b_idx + 1 < buckets else len(scored)]
+        if not b_slice:
+            continue
+        best_start = max(b_slice, key=lambda x: x[0])[1]
+        if all(abs(best_start - cs) >= win_len for cs in chosen_starts):
+            chosen_starts.append(best_start)
+
+    for _, st in sorted(scored, key=lambda x: x[0], reverse=True):
+        if len(chosen_starts) >= max_windows:
+            break
+        if all(abs(st - cs) >= win_len for cs in chosen_starts):
+            chosen_starts.append(st)
+
+    return [
+        (float(st), min(float(win_len), max(5.0, total_duration - float(st))))
+        for st in sorted(chosen_starts[:max_windows])
+        if float(st) < total_duration - 2.0
+    ]
+
+
+def _run_whisper_pass(
+    model,
+    audio_file: Path,
+    language: str | None,
+    beam_size: int,
+    offset_sec: float = 0.0,
+) -> list[WordToken]:
+    segments, _ = model.transcribe(
+        str(audio_file),
         language=language,
+        beam_size=beam_size,
         word_timestamps=True,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 350},
@@ -68,14 +162,90 @@ def transcribe_words(
             text = (w.word or "").strip()
             if not text:
                 continue
+            s = max(0.0, float(w.start)) + offset_sec
+            e = max(float(w.start) + 0.05, float(w.end)) + offset_sec
             tokens.append(
                 WordToken(
                     word=text,
-                    start=max(0.0, float(w.start)),
-                    end=max(float(w.start) + 0.05, float(w.end)),
+                    start=round(s, 3),
+                    end=round(e, 3),
                     probability=float(getattr(w, "probability", 1.0) or 1.0),
                 )
             )
+    return tokens
+
+
+def transcribe_words(
+    media_path: Path,
+    model_size: str | None = None,
+    compute_type: str | None = None,
+    language: str | None = None,
+    total_duration: float | None = None,
+    workdir: Path | None = None,
+) -> list[WordToken]:
+    """
+    Run faster-whisper with word timestamps on CPU (int8).
+    For long VODs (> 4 min, e.g. 5h livestreams), scout up to 6 active 60s windows using
+    fast `tiny` int8 instead of blocking 45+ minutes on the entire raw file.
+    """
+    dur = float(total_duration or 0.0)
+    if dur <= 0.0:
+        try:
+            dur = float(probe_media(media_path).duration or 0.0)
+        except Exception:
+            dur = 0.0
+
+    ctype = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    if dur > 240.0:
+        rms_1hz = _scan_audio_rms_1hz(media_path)
+        windows = _select_scout_windows_from_rms(rms_1hz, dur)
+        scout_size = model_size or os.getenv("WHISPER_SCOUT_MODEL", "tiny")
+        model = _get_whisper_model(scout_size, ctype)
+        logger.info(
+            "Long VOD (%.1fs): scouting %d active windows (%.0fs total) with whisper '%s'",
+            dur,
+            len(windows),
+            sum(w[1] for w in windows),
+            scout_size,
+        )
+        tokens: list[WordToken] = []
+        with tempfile.TemporaryDirectory(dir=str(workdir) if workdir else None) as tmp_dir:
+            for idx, (w_start, w_dur) in enumerate(windows):
+                slice_wav = Path(tmp_dir) / f"scout_{idx}.wav"
+                res = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{w_start:.3f}",
+                        "-t",
+                        f"{w_dur:.3f}",
+                        "-i",
+                        str(media_path),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        str(slice_wav),
+                    ],
+                    capture_output=True,
+                    timeout=90,
+                )
+                if res.returncode == 0 and slice_wav.exists() and slice_wav.stat().st_size > 1000:
+                    tokens.extend(
+                        _run_whisper_pass(model, slice_wav, language, beam_size=1, offset_sec=w_start)
+                    )
+                    slice_wav.unlink(missing_ok=True)
+        logger.info("Transcribed %d scout word tokens across %d windows", len(tokens), len(windows))
+        return tokens
+
+    size = model_size or os.getenv("WHISPER_MODEL", "small")
+    model = _get_whisper_model(size, ctype)
+    tokens = _run_whisper_pass(model, media_path, language, beam_size=5, offset_sec=0.0)
     logger.info("Transcribed %d word tokens", len(tokens))
     return tokens
 
@@ -186,21 +356,48 @@ def _heuristic_director(
     end_sec = min(total_duration, target_dur)
 
     if words and total_duration > target_dur + 2.0:
+        brief_terms = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z0-9]{3,}", f"{rules.campaign_summary} {' '.join(rules.required_hashtags)} {' '.join(rules.required_mentions)}")
+            if t.lower() not in INDONESIAN_STOPWORDS
+        }
+        # Evaluate sparse candidate timestamps directly over transcribed dialogue (O(len(words)), instant even on 6h VODs)
+        cand_starts = sorted({max(0.0, w.start - 0.3) for w in words[::3]})
+        if not cand_starts:
+            cand_starts = [0.0]
         best_score = -1.0
-        step = 2.0
-        t = 0.0
-        while t + rules.min_duration_sec <= total_duration:
+        for t in cand_starts:
+            if t + rules.min_duration_sec > total_duration:
+                continue
             w_end = min(total_duration, t + target_dur)
             window_words = [w for w in words if t <= w.start <= w_end]
+            if not window_words:
+                continue
+            # Reject segments spanning large empty gaps between distant scouted windows
+            has_huge_gap = any(
+                (window_words[i + 1].start - window_words[i].end) > 12.0
+                for i in range(len(window_words) - 1)
+            )
+            if has_huge_gap:
+                continue
             score = float(len(window_words))
-            if window_words and window_words[0].word.endswith("?"):
+            if window_words[0].word.endswith("?"):
                 score += 4.0
+            if brief_terms:
+                matched = sum(
+                    1
+                    for w in window_words
+                    if re.sub(r"[^a-z0-9]", "", w.word.lower()) in brief_terms
+                )
+                score += matched * 6.0
             if score > best_score:
                 best_score = score
-                start_sec, end_sec = t, w_end
-            t += step
+                start_sec = window_words[0].start
+                end_sec = min(total_duration, max(start_sec + rules.min_duration_sec, window_words[-1].end))
 
     start_sec, end_sec = snap_to_word_boundaries(start_sec, end_sec, words, total_duration)
+    if end_sec - start_sec > rules.max_duration_sec:
+        end_sec = round(min(total_duration, start_sec + rules.max_duration_sec), 3)
     dur = max(3.0, end_sec - start_sec)
 
     sub_words = [w for w in words if start_sec <= w.start <= end_sec]
