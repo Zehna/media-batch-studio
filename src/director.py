@@ -12,7 +12,7 @@ from src.style_presets import ARCHETYPES, PALETTES, select_archetype_from_contex
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
 
 INDONESIAN_STOPWORDS = {
     "yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pada",
@@ -156,8 +156,23 @@ def _build_default_caption(summary_line: str, rules: CampaignRules) -> str:
 
 
 def _extract_spec_callout(corpus: str) -> str | None:
-    m = re.search(r"\b(SPF\s*\d+\s*PA\+{1,4}|NO\s+WHITE\s+CAST|\d+%\s*[A-Za-z]+|\d+\s*(?:MP|Hz|mAh|GB|Watt))\b", corpus, re.I)
-    return m.group(1).upper()[:26] if m else None
+    spf_pa = re.search(r"\bSPF\s*(\d+)(?:\s*PA\s*(\+{1,4}|(?:plus(?:\s+plus)*)))?", corpus, re.I)
+    if spf_pa:
+        num = spf_pa.group(1)
+        pa_raw = (spf_pa.group(2) or "").strip().lower()
+        if pa_raw:
+            plus_cnt = pa_raw.count("+") if "+" in pa_raw else len(re.findall(r"plus", pa_raw))
+            return f"SPF {num} PA{'+' * max(1, min(4, plus_cnt))}"[:26]
+        return f"SPF {num}"[:26]
+    m = re.search(
+        r"\b((?:NO|TANPA)\s+WHITE\s+CAST|\d+%\s*[A-Za-z]+|\d+\s*(?:MP|Hz|mAh|GB|Watt))\b",
+        corpus,
+        re.I,
+    )
+    if not m:
+        return None
+    txt = re.sub(r"\s+", " ", m.group(1)).upper()
+    return txt.replace("TANPA WHITE CAST", "NO WHITE CAST")[:26]
 
 
 def _heuristic_director(

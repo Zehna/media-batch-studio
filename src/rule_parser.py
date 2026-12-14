@@ -14,7 +14,7 @@ from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
 
 
 def extract_document_text(path: Path) -> str:
@@ -103,7 +103,7 @@ def _heuristic_parse_rules(
         forbidden.extend(w for w in items if 2 <= len(w) <= 32)
 
     preferred_lut = "slay-04-film.cube"
-    if any(k in lower for k in ("skincare", "beauty", "portrait", "kulit", "wajah")):
+    if any(k in lower for k in ("skincare", "beauty", "portrait", "kulit", "wajah", "sunscreen", "spf", "kahf", "grooming")):
         preferred_lut = "slay-05-portrait.cube"
     elif any(k in lower for k in ("senja", "travel", "outdoor", "kopi", "amber")):
         preferred_lut = "slay-01-amber.cube"

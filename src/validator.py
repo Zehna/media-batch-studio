@@ -39,8 +39,12 @@ def validate_clip(
     metrics["duration_sec"] = round(info.duration, 2)
     metrics["width"] = info.width
     metrics["height"] = info.height
+    metrics["fps"] = round(info.fps, 2)
     metrics["video_codec"] = info.video_codec
     metrics["audio_codec"] = info.audio_codec or "none"
+    if cue_sheet is not None:
+        metrics["archetype"] = cue_sheet.archetype
+        metrics["palette"] = cue_sheet.palette_name
 
     if info.video_codec.lower() != "h264":
         errors.append(f"Video codec must be h264, got {info.video_codec}")

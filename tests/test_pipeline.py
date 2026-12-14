@@ -13,8 +13,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 from docx import Document
 
-from src.director import direct_video_cues, snap_to_word_boundaries
+from src.director import _extract_spec_callout, direct_video_cues, snap_to_word_boundaries
 from src.drive_loader import extract_drive_urls, extract_google_doc_id
+from src.editor.broll_fetcher import PreparedBRoll
 from src.editor.ffprobe_utils import measure_loudness, probe_media, run_ffmpeg
 from src.editor.kinetic_captions import (
     generate_kinetic_ass,
@@ -24,7 +25,7 @@ from src.editor.kinetic_captions import (
 from src.editor.master_render import master_render_clip
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
 from src.editor.smart_crop import smart_reframe_video
-from src.models import CampaignRules, SfxCue, WordToken, ZoomCue
+from src.models import BRollCue, CampaignRules, DirectorCueSheet, SfxCue, WordToken, ZoomCue
 from src.publishers.notifier import ProgressTracker, render_progress_bar
 from src.rule_parser import parse_campaign_rules
 from src.style_presets import select_archetype_from_context
@@ -137,6 +138,52 @@ def test_style_presets_and_archetype_variety() -> None:
     assert arch2 == "split_screen_proof"
     assert arch3 == "documentary_calm"
     assert pal3 == "warm_editorial"
+    assert _extract_spec_callout("Kahf punya SPF 50 PA plus plus dan tanpa white cast") == "SPF 50 PA++"
+    assert _extract_spec_callout("Ringan banget tanpa white cast dipakai outdoor") == "NO WHITE CAST"
+
+
+def test_broll_pip_and_whip_pan_render(tmp_path: Path) -> None:
+    base_mp4 = tmp_path / "base.mp4"
+    broll_mp4 = tmp_path / "broll.mp4"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "color=c=0x0F172A:s=1080x1920:r=30:d=2.4",
+            "-f", "lavfi", "-i", "sine=f=330:r=48000:d=2.4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", str(base_mp4),
+        ]
+    )
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "color=c=0xEF4444:s=1080x1920:r=30:d=1.2",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(broll_mp4),
+        ]
+    )
+    br = PreparedBRoll(cue=BRollCue(time=0.6, duration=1.2, query="product", transition="slideleft"), clip_path=broll_mp4)
+
+    out_pip = tmp_path / "pip.mp4"
+    master_render_clip(
+        reframed_video=base_mp4,
+        ass_path=None,
+        cue_sheet=DirectorCueSheet(start_sec=0.0, end_sec=2.4, archetype="product_spec_commercial"),
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path / "w_pip",
+        output_mp4=out_pip,
+        brolls=[br],
+    )
+    assert probe_media(out_pip).width == 1080
+
+    out_slide = tmp_path / "slide.mp4"
+    master_render_clip(
+        reframed_video=base_mp4,
+        ass_path=None,
+        cue_sheet=DirectorCueSheet(start_sec=0.0, end_sec=2.4, archetype="kinetic_ugc_hybrid"),
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path / "w_slide",
+        output_mp4=out_slide,
+        brolls=[br],
+    )
+    assert probe_media(out_slide).width == 1080
 
 
 def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
@@ -345,7 +392,7 @@ def test_end_to_end_render_pipeline_smoke(tmp_path: Path) -> None:
     assert report.metrics["audio_codec"] == "aac"
     lufs, tp = measure_loudness(final_mp4)
     assert lufs is not None and -17.5 <= lufs <= -11.5
-    assert tp is not None and tp <= -0.5
+    assert tp is not None and tp <= -0.8
 
     # Verify visual frames are non-black and show expected 1080x1920 dimensions
     probe_frame = tmp_path / "frame_hook.png"

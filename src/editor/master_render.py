@@ -433,7 +433,7 @@ def master_render_clip(
 
     # --- VIDEO FILTERGRAPH (30 fps CFR + 60-30-10 Grade + Soft Pre-Blended LUT + Grain + Clean UI) ---
     v_filters: list[str] = []
-    grade_steps = ["[0:v]fps=30,format=yuv420p", "eq=contrast=1.04:saturation=1.06:gamma=1.01"]
+    grade_steps = ["[0:v]fps=30,setsar=1,format=yuv420p", "eq=contrast=1.04:saturation=1.06:gamma=1.01"]
     if palette.colorbalance:
         grade_steps.append(f"colorbalance={palette.colorbalance}")
     if lut_file:
@@ -477,15 +477,24 @@ def master_render_clip(
                 f"{cur_v}{b_lbl}overlay=x={x_max - pip_w}:y=415:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
             )
         else:
+            tr = getattr(br.cue, "transition", "fade")
             v_filters.append(
-                f"[{b_idx}:v]fps=30,format=yuva420p,"
-                f"fade=t=in:st=0:d=0.25:alpha=1,"
-                f"fade=t=out:st={fade_out_st:.3f}:d=0.25:alpha=1,"
+                f"[{b_idx}:v]fps=30,setsar=1,format=yuva420p,"
+                f"fade=t=in:st=0:d=0.22:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.3f}:d=0.22:alpha=1,"
                 f"setpts=PTS-STARTPTS+{t0:.3f}/TB{b_lbl};"
             )
             next_v = f"[v_br_{b_num}]"
+            if tr == "slideleft":
+                ox = f"'max(0,(1-min(max(0,t-{t0:.3f})/0.18,1))*{OUT_W})'"
+                oy = "0"
+            elif tr == "wipeup":
+                ox = "0"
+                oy = f"'max(0,(1-min(max(0,t-{t0:.3f})/0.22,1))*{OUT_H})'"
+            else:
+                ox, oy = "0", "0"
             v_filters.append(
-                f"{cur_v}{b_lbl}overlay=0:0:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
+                f"{cur_v}{b_lbl}overlay=x={ox}:y={oy}:enable='between(t,{t0:.3f},{t0 + b_dur:.3f})':eof_action=pass{next_v};"
             )
         cur_v = next_v
 
@@ -569,7 +578,7 @@ def master_render_clip(
             "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
             "afftdn=nf=-25,"
             "equalizer=f=6000:t=q:w=2:g=-4,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11[voice_norm];"
+            "loudnorm=I=-14:TP=-2.0:LRA=11[voice_norm];"
         )
     else:
         a_filters.append(
@@ -606,16 +615,16 @@ def master_render_clip(
         )
         mix_streams.append(s_lbl)
 
+    # 4x oversampled True-Peak limiting keeps mixed BGM + SFX + AAC encodes safely <= -1.0 dBTP
+    tp_limiter = "aresample=192000,alimiter=limit=0.76:attack=3:release=60:level=disabled,aresample=48000"
     if len(mix_streams) > 1:
         a_filters.append(
             f"{''.join(mix_streams)}amix=inputs={len(mix_streams)}:duration=first:normalize=0,"
-            "afade=t=in:st=0:d=0.03,"
-            "alimiter=limit=0.84:attack=5:release=50[a_final]"
+            f"afade=t=in:st=0:d=0.03,{tp_limiter}[a_final]"
         )
     else:
         a_filters.append(
-            f"{mix_streams[0]}afade=t=in:st=0:d=0.03,"
-            "alimiter=limit=0.84:attack=5:release=50[a_final]"
+            f"{mix_streams[0]}afade=t=in:st=0:d=0.03,{tp_limiter}[a_final]"
         )
 
     filter_complex = "".join(v_filters) + "".join(a_filters)
