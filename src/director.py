@@ -10,14 +10,29 @@ from pathlib import Path
 
 import numpy as np
 
+from pydantic import BaseModel, Field
+
+from plugins.ai.router import GEMINI_MODELS, generate_structured_with_cascade
 from src.editor.ffprobe_utils import probe_media
-from src.models import BRollCue, CampaignRules, DirectorCueSheet, SfxCue, WordToken, ZoomCue
+from src.models import (
+    BRollCue,
+    CampaignRules,
+    DirectorCueSheet,
+    JobSpec,
+    SfxCue,
+    WordToken,
+    ZoomCue,
+)
 from src.security import REDACTOR
-from src.style_presets import ARCHETYPES, PALETTES, select_archetype_from_context
+from src.style_presets import (
+    ARCHETYPES,
+    PALETTES,
+    get_archetype,
+    get_palette,
+    select_archetype_from_context,
+)
 
 logger = logging.getLogger(__name__)
-
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
 
 INDONESIAN_STOPWORDS = {
     "yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pada",
@@ -472,95 +487,276 @@ def _heuristic_director(
     )
 
 
+def _finalize_cue_boundaries(
+    cue: DirectorCueSheet,
+    words: list[WordToken],
+    total_duration: float,
+    rules: CampaignRules,
+    fallback: DirectorCueSheet,
+) -> DirectorCueSheet:
+    pal = get_palette(cue.palette_name)
+    if not cue.color_lut.endswith(".cube"):
+        cue.color_lut = pal.lut_file
+    s, e = snap_to_word_boundaries(cue.start_sec, cue.end_sec, words, total_duration)
+    if e - s > rules.max_duration_sec:
+        e = min(total_duration, s + rules.max_duration_sec)
+    if e - s < min(total_duration, rules.min_duration_sec):
+        e = min(total_duration, s + rules.min_duration_sec)
+    cue.start_sec, cue.end_sec = round(s, 3), round(e, 3)
+    cue.zoom_cues = [z for z in cue.zoom_cues if s <= z.time <= e]
+    cue.broll_cues = [b for b in cue.broll_cues if s <= b.time <= e - 1.0]
+    cue.sfx_cues = [x for x in cue.sfx_cues if s <= x.time <= e]
+    if not cue.caption_draft:
+        cue.caption_draft = fallback.caption_draft
+    else:
+        missing = [
+            tok
+            for tok in (*rules.required_mentions, *rules.required_hashtags)
+            if tok.lower() not in cue.caption_draft.lower()
+        ]
+        if missing:
+            cue.caption_draft = f"{cue.caption_draft}\n\n{' '.join(missing)}".strip()
+    REDACTOR.register(cue.caption_draft)
+    return cue
+
+
 def direct_video_cues(
     words: list[WordToken],
     total_duration: float,
     rules: CampaignRules,
     scene_times: list[float] | None = None,
 ) -> DirectorCueSheet:
-    """Generate Creative Direction DirectorCueSheet JSON using Gemini + boundary snapping."""
+    """Generate Creative Direction DirectorCueSheet JSON via Multi-AI Cascade + boundary snapping."""
     fallback = _heuristic_director(words, total_duration, rules)
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     timeline = _build_transcript_timeline(words)
-
-    if not api_key or not timeline:
+    if not timeline:
         return fallback
 
-    try:
-        from google import genai
-        from google.genai import types
+    scene_hint = ", ".join(f"{t:.2f}s" for t in (scene_times or [])[:15]) or "auto"
+    prompt = (
+        "ROLE: Creative Director & Senior Short-Form Video Editor (9:16 Editorial Engine).\n"
+        "Pilih SATU segmen paling kuat berdurasi "
+        f"{rules.min_duration_sec:.0f}-{rules.max_duration_sec:.0f} detik (total video: {total_duration:.1f}s) "
+        "dengan struktur 4 babak: Hook (0-3s), Setup, Punchline/Value, Loop/CTA.\n"
+        f"Ketentuan Campaign: {rules.model_dump_json()}\n"
+        f"Scene Cut PySceneDetect: [{scene_hint}]\n\n"
+        "ATURAN KREATIF WAJIB:\n"
+        "1. PILIH 1 archetype sesuai niche agar video variatif & tidak monoton:\n"
+        "   - clean_editorial_minimal | kinetic_ugc_hybrid | documentary_calm | product_spec_commercial | split_screen_proof\n"
+        "2. PALET 60-30-10 (`palette_name`): skincare_navy | warm_editorial | tech_obsidian | ugc_slate_yellow\n"
+        "3. FONT PAIRING (`font_pairing`): editorial_luxury | modern_tech_clean | bold_ugc_impact | swiss_documentary | warm_humanist\n"
+        "4. HOOK & CALLOUT:\n"
+        "   - hook_banner_text maksimal 6 kata yang tajam memancing rasa ingin tahu.\n"
+        "   - spec_badge_text opsional (2-4 kata fakta produk mis. 'SPF 50 PA++++', 'NO WHITE CAST', hanya bila relevan produk/promo).\n"
+        "   - lower_third_text opsional bila documentary_calm.\n"
+        "5. GRAMATIKA CUT & PACING (RASIO 80/20):\n"
+        "   - zoom_cues pakai scale halus 1.05-1.08 tiap 2.5-3.5 detik (bukan zoom ekstrem).\n"
+        "   - broll_cues 1-2 query bahasa Inggris portrait; pakai transition 'fade' atau maksimal 1 'slideleft'.\n"
+        "   - sfx_cues micro-SFX halus (gain_db -16 sampai -19, type: pop, whoosh_soft, tick, riser).\n"
+        "   - color_lut pilih salah satu: slay-01-amber.cube, slay-02-fade.cube, slay-03-neon.cube, slay-04-film.cube, slay-05-portrait.cube.\n"
+        "   - grain_strength: 2 atau 3.\n"
+        "   - caption_draft wajib menyertakan semua required_hashtags dan required_mentions, bebas forbidden_words.\n\n"
+        f"TRANSKRIP BERTIMESTAMP:\n{timeline}"
+    )
 
-        client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(timeout=35000)
-        )
-        scene_hint = ", ".join(f"{t:.2f}s" for t in (scene_times or [])[:15]) or "auto"
-        prompt = (
-            "ROLE: Creative Director & Senior Short-Form Video Editor (9:16 Editorial Engine).\n"
-            "Pilih SATU segmen paling kuat berdurasi "
-            f"{rules.min_duration_sec:.0f}-{rules.max_duration_sec:.0f} detik (total video: {total_duration:.1f}s) "
-            "dengan struktur 4 babak: Hook (0-3s), Setup, Punchline/Value, Loop/CTA.\n"
-            f"Ketentuan Campaign: {rules.model_dump_json()}\n"
-            f"Scene Cut PySceneDetect: [{scene_hint}]\n\n"
-            "ATURAN KREATIF WAJIB:\n"
-            "1. PILIH 1 archetype sesuai niche agar video variatif & tidak monoton:\n"
-            "   - clean_editorial_minimal | kinetic_ugc_hybrid | documentary_calm | product_spec_commercial | split_screen_proof\n"
-            "2. PALET 60-30-10 (`palette_name`): skincare_navy | warm_editorial | tech_obsidian | ugc_slate_yellow\n"
-            "3. FONT PAIRING (`font_pairing`): editorial_luxury | modern_tech_clean | bold_ugc_impact | swiss_documentary | warm_humanist\n"
-            "4. HOOK & CALLOUT:\n"
-            "   - hook_banner_text maksimal 6 kata yang tajam memancing rasa ingin tahu.\n"
-            "   - spec_badge_text opsional (2-4 kata fakta produk mis. 'SPF 50 PA++++', 'NO WHITE CAST', hanya bila relevan produk/promo).\n"
-            "   - lower_third_text opsional bila documentary_calm.\n"
-            "5. GRAMATIKA CUT & PACING (RASIO 80/20):\n"
-            "   - zoom_cues pakai scale halus 1.05-1.08 tiap 2.5-3.5 detik (bukan zoom ekstrem).\n"
-            "   - broll_cues 1-2 query bahasa Inggris portrait; pakai transition 'fade' atau maksimal 1 'slideleft'.\n"
-            "   - sfx_cues micro-SFX halus (gain_db -16 sampai -19, type: pop, whoosh_soft, tick, riser).\n"
-            "   - color_lut pilih salah satu: slay-01-amber.cube, slay-02-fade.cube, slay-03-neon.cube, slay-04-film.cube, slay-05-portrait.cube.\n"
-            "   - grain_strength: 2 atau 3.\n"
-            "   - caption_draft wajib menyertakan semua required_hashtags dan required_mentions, bebas forbidden_words.\n\n"
-            f"TRANSKRIP BERTIMESTAMP:\n{timeline}"
-        )
-
-        for model_name in GEMINI_MODELS:
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_json_schema=DirectorCueSheet.model_json_schema(),
-                        temperature=0.25,
-                    ),
-                )
-                if resp.text:
-                    cue = DirectorCueSheet.model_validate_json(resp.text)
-                    if not cue.color_lut.endswith(".cube"):
-                        cue.color_lut = PALETTES[cue.palette_name].lut_file
-                    s, e = snap_to_word_boundaries(
-                        cue.start_sec, cue.end_sec, words, total_duration
-                    )
-                    if e - s > rules.max_duration_sec:
-                        e = min(total_duration, s + rules.max_duration_sec)
-                    if e - s < min(total_duration, rules.min_duration_sec):
-                        e = min(total_duration, s + rules.min_duration_sec)
-                    cue.start_sec, cue.end_sec = round(s, 3), round(e, 3)
-                    cue.zoom_cues = [z for z in cue.zoom_cues if s <= z.time <= e]
-                    cue.broll_cues = [b for b in cue.broll_cues if s <= b.time <= e - 1.0]
-                    cue.sfx_cues = [x for x in cue.sfx_cues if s <= x.time <= e]
-                    if not cue.caption_draft:
-                        cue.caption_draft = fallback.caption_draft
-                    else:
-                        missing = [
-                            tok
-                            for tok in (*rules.required_mentions, *rules.required_hashtags)
-                            if tok.lower() not in cue.caption_draft.lower()
-                        ]
-                        if missing:
-                            cue.caption_draft = f"{cue.caption_draft}\n\n{' '.join(missing)}".strip()
-                    REDACTOR.register(cue.caption_draft)
-                    return cue
-            except Exception as exc:
-                logger.warning("Gemini director failed on %s (%s)", model_name, type(exc).__name__)
-    except Exception as exc:
-        logger.warning("Gemini client unavailable (%s), using heuristic director", type(exc).__name__)
-
+    cue = generate_structured_with_cascade(
+        prompt=prompt,
+        schema_cls=DirectorCueSheet,
+        system_prompt="You are a Senior Creative Director returning strictly valid DirectorCueSheet JSON.",
+        temperature=0.25,
+        use_gemini_json_schema_dict=True,
+    )
+    if cue is not None:
+        return _finalize_cue_boundaries(cue, words, total_duration, rules, fallback)
     return fallback
+
+
+class _MultiClipItem(BaseModel):
+    title: str = "Sorotan Menarik"
+    hook_text: str = "MOMEN PENTING"
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(ge=0.5)
+    viral_score: int = Field(default=80, ge=0, le=100)
+    reason: str = ""
+    caption: str = ""
+
+
+class _MultiClipPlan(BaseModel):
+    clips: list[_MultiClipItem] = Field(default_factory=list)
+
+
+def _overlap_ratio(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    inter = max(0.0, min(a_end, b_end) - max(a_start, b_start))
+    shortest = max(0.1, min(a_end - a_start, b_end - b_start))
+    return inter / shortest
+
+
+def direct_multi_clips(
+    words: list[WordToken],
+    total_duration: float,
+    rules: CampaignRules,
+    job: JobSpec,
+) -> list[DirectorCueSheet]:
+    """
+    Detect 1..N non-overlapping viral/educational highlights for Matrix Render (`clip` / `multi_clip` mode),
+    pairing Creative Direction Bible v1 archetypes with Multi-AI Cascade.
+    """
+    max_clips = max(1, min(10, int(job.max_clips)))
+    dur_presets = {"short": (15.0, 40.0), "standard": (35.0, 65.0), "long": (55.0, 90.0)}
+    has_custom_rule_dur = rules.min_duration_sec != 15.0 or rules.max_duration_sec != 59.0
+    if job.duration_preset == "standard" and has_custom_rule_dur:
+        p_min, p_max = rules.min_duration_sec, rules.max_duration_sec
+    else:
+        p_min, p_max = dur_presets.get(job.duration_preset, (rules.min_duration_sec, rules.max_duration_sec))
+        if has_custom_rule_dur:
+            p_min = max(3.0, min(p_min, rules.max_duration_sec))
+            p_max = max(p_min + 2.0, min(p_max, rules.max_duration_sec))
+    min_d = min(total_duration, max(3.0, p_min))
+    max_d = min(total_duration, max(min_d + 2.0, p_max))
+    if max_clips > 1 and total_duration < max_clips * min_d:
+        slot = max(3.0, total_duration / max_clips)
+        min_d = max(3.0, min(min_d, slot * 0.75))
+        max_d = max(min_d + 1.0, min(max_d, slot * 1.1))
+
+    if max_clips == 1:
+        single = direct_video_cues(words, total_duration, rules)
+        single.framing_mode = job.framing
+        single.render_engine = job.render_engine
+        single.motion_level = job.motion_level
+        single.subtitle_style = job.subtitle_style
+        if not job.auto_hook:
+            single.hook_banner_text = ""
+        if not job.broll_enabled:
+            single.broll_cues = []
+        return [single]
+
+    raw_items: list[_MultiClipItem] = []
+    timeline = _build_transcript_timeline(words, max_chars=14000)
+    if timeline:
+        prompt = (
+            f"Pilih {max_clips} segmen non-tumpang-tindih paling menarik berdurasi {min_d:.0f}-{max_d:.0f} detik "
+            f"(gaya: {job.clip_style_mode}, total video: {total_duration:.1f}s).\n"
+            f"Ketentuan wajib hashtag/mention: {rules.required_hashtags} {rules.required_mentions}\n"
+            f"TRANSKRIP:\n{timeline}"
+        )
+        plan = generate_structured_with_cascade(
+            prompt=prompt,
+            schema_cls=_MultiClipPlan,
+            system_prompt="Return non-overlapping highlight intervals strictly matching schema.",
+            temperature=0.3,
+        )
+        if plan and plan.clips:
+            raw_items = plan.clips
+
+    chosen_sheets: list[DirectorCueSheet] = []
+    archetype_rotation = [
+        "clean_editorial_minimal",
+        "kinetic_ugc_hybrid",
+        "product_spec_commercial",
+        "documentary_calm",
+        "split_screen_proof",
+    ]
+
+    for item in sorted(raw_items, key=lambda x: (-x.viral_score, x.start_sec)):
+        s, e = snap_to_word_boundaries(item.start_sec, item.end_sec, words, total_duration)
+        if e - s > max_d:
+            e = min(total_duration, s + max_d)
+        if e - s < min_d:
+            e = min(total_duration, s + min_d)
+        if any(_overlap_ratio(s, e, c.start_sec, c.end_sec) > 0.35 for c in chosen_sheets):
+            continue
+        idx = len(chosen_sheets)
+        arch_name = archetype_rotation[idx % len(archetype_rotation)]
+        prof = get_archetype(arch_name)
+        pal = get_palette(prof.default_palette)
+        sub_words = [w for w in words if s <= w.start <= e]
+        kws = _extract_top_keywords(sub_words) or ["penting", "tips"]
+        cue = DirectorCueSheet(
+            clip_id=f"clip_{idx + 1:02d}",
+            clip_index=idx,
+            title=item.title[:80],
+            viral_score=item.viral_score,
+            reason=item.reason[:180],
+            start_sec=round(s, 3),
+            end_sec=round(e, 3),
+            archetype=arch_name,
+            palette_name=prof.default_palette,
+            font_pairing=prof.default_font_pairing,
+            hook_banner_text=(item.hook_text.upper()[:44] if job.auto_hook else ""),
+            color_lut=pal.lut_file,
+            grain_strength=prof.grain_strength,
+            framing_mode=job.framing,
+            render_engine=job.render_engine,
+            motion_level=job.motion_level,
+            subtitle_style=job.subtitle_style,
+            zoom_cues=[
+                ZoomCue(time=round(s + (e - s) * 0.35, 2), scale=prof.zoom_scale, duration=2.2),
+                ZoomCue(time=round(s + (e - s) * 0.72, 2), scale=prof.zoom_scale, duration=2.2),
+            ],
+            broll_cues=[],
+            sfx_cues=(
+                [SfxCue(time=round(s + 0.05, 2), type="pop", gain_db=prof.sfx_gain_db)]
+                if job.broll_enabled
+                else []
+            ),
+            caption_keywords_highlight=kws,
+            caption_draft=_build_default_caption(item.caption or item.title, rules),
+        )
+        chosen_sheets.append(cue)
+        if len(chosen_sheets) >= max_clips:
+            break
+
+    # Deterministic stride fallback if AI returned fewer than desired clips
+    if len(chosen_sheets) < max_clips:
+        avg_target = (min_d + max_d) / 2.0
+        if max_clips > 1 and total_duration < max_clips * avg_target:
+            target = max(3.0, total_duration / max_clips * 0.92)
+        else:
+            target = min(avg_target, max(3.0, total_duration))
+        stride = max(target, (total_duration - target) / max(1, max_clips - 1)) if max_clips > 1 else 0.0
+        for i in range(max_clips):
+            if len(chosen_sheets) >= max_clips:
+                break
+            s = min(max(0.0, i * stride), max(0.0, total_duration - target))
+            e = min(total_duration, s + target)
+            if any(_overlap_ratio(s, e, c.start_sec, c.end_sec) > 0.35 for c in chosen_sheets):
+                continue
+            idx = len(chosen_sheets)
+            arch_name = archetype_rotation[idx % len(archetype_rotation)]
+            prof = get_archetype(arch_name)
+            pal = get_palette(prof.default_palette)
+            sub_words = [w for w in words if s <= w.start <= e]
+            kws = _extract_top_keywords(sub_words) or ["sorotan", "tips"]
+            hook_words = [re.sub(r"[^\w\s]", "", w.word) for w in sub_words[:6] if w.word.strip()]
+            hook_txt = (" ".join(hook_words).upper()[:44] or f"MOMEN MENARIK #{idx + 1}") if job.auto_hook else ""
+            chosen_sheets.append(
+                DirectorCueSheet(
+                    clip_id=f"clip_{idx + 1:02d}",
+                    clip_index=idx,
+                    title=f"Sorotan #{idx + 1}",
+                    viral_score=76 - idx * 2,
+                    reason="Balanced timeline highlight selection",
+                    start_sec=round(s, 3),
+                    end_sec=round(e, 3),
+                    archetype=arch_name,
+                    palette_name=prof.default_palette,
+                    font_pairing=prof.default_font_pairing,
+                    hook_banner_text=hook_txt,
+                    color_lut=pal.lut_file,
+                    grain_strength=prof.grain_strength,
+                    framing_mode=job.framing,
+                    render_engine=job.render_engine,
+                    motion_level=job.motion_level,
+                    subtitle_style=job.subtitle_style,
+                    zoom_cues=[ZoomCue(time=round(s + (e - s) * 0.4, 2), scale=prof.zoom_scale, duration=2.2)],
+                    sfx_cues=(
+                        [SfxCue(time=round(s + 0.05, 2), type="pop", gain_db=prof.sfx_gain_db)]
+                        if job.broll_enabled
+                        else []
+                    ),
+                    caption_keywords_highlight=kws,
+                    caption_draft=_build_default_caption(f"Sorotan #{idx + 1}", rules),
+                )
+            )
+
+    return chosen_sheets

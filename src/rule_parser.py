@@ -9,12 +9,11 @@ from pathlib import Path
 from docx import Document
 from pypdf import PdfReader
 
+from plugins.ai.router import GEMINI_MODELS, generate_structured_with_cascade
 from src.models import CampaignRules, PlatformName
 from src.security import REDACTOR
 
 logger = logging.getLogger(__name__)
-
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
 
 
 def extract_document_text(path: Path) -> str:
@@ -83,8 +82,9 @@ def _heuristic_parse_rules(
             mode = "clip"
 
     hashtags = re.findall(r"#[A-Za-z0-9_]{2,40}", corpus)
-    # Remove mode directive tags from required campaign hashtags
-    hashtags = [h for h in hashtags if h.lower() not in {"#clip", "#thread", "#both"}]
+    # Remove mode/engine directive tags from required campaign hashtags
+    _flag_tags = {"#clip", "#thread", "#both", "#hyperframes", "#fast", "#studio", "#open", "#editable"}
+    hashtags = [h for h in hashtags if h.lower() not in _flag_tags]
     mentions = re.findall(r"@[A-Za-z0-9_.]{2,40}", corpus)
 
     min_dur, max_dur = 15.0, 60.0
@@ -137,72 +137,61 @@ def parse_campaign_rules(
     requested_mode: str = "auto",
     available_luts: list[str] | None = None,
 ) -> CampaignRules:
-    """Parse Drive documents and Telegram brief into validated CampaignRules."""
+    """Parse Drive documents and Telegram brief into validated CampaignRules using Multi-AI Cascade."""
     corpus = collect_brief_corpus(brief_docs, telegram_brief)
     fallback = _heuristic_parse_rules(corpus, logo_files, requested_mode=requested_mode)
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or not corpus:
+    if not corpus:
         return fallback
 
-    try:
-        from google import genai
-        from google.genai import types
+    lut_list = ", ".join(
+        available_luts
+        or [
+            "slay-01-amber.cube",
+            "slay-02-fade.cube",
+            "slay-03-neon.cube",
+            "slay-04-film.cube",
+            "slay-05-portrait.cube",
+        ]
+    )
+    logo_list = ", ".join(p.name for p in logo_files) or "none"
+    prompt = (
+        "Ekstrak seluruh ketentuan campaign berikut menjadi JSON terstruktur sesuai schema.\n"
+        f"Mode diminta user: {requested_mode}\n"
+        f"File logo PNG tersedia di Drive: {logo_list}\n"
+        f"Pilihan color LUT tersedia: {lut_list}\n"
+        "Aturan:\n"
+        "- Ambil semua hashtag wajib (#...) dan mention wajib (@...). Jangan masukkan #clip/#thread/#both.\n"
+        "- Ambil kata terlarang jika disebutkan.\n"
+        "- Pilih watermark_filename dari daftar logo jika tersedia.\n"
+        "- Pilih preferred_lut paling cocok dengan nuansa campaign.\n\n"
+        f"TEKS BRIEF:\n{corpus[:18000]}"
+    )
 
-        client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(timeout=35000)
-        )
-        lut_list = ", ".join(available_luts or ["slay-01-amber.cube", "slay-02-fade.cube", "slay-03-neon.cube", "slay-04-film.cube", "slay-05-portrait.cube"])
-        logo_list = ", ".join(p.name for p in logo_files) or "none"
+    parsed = generate_structured_with_cascade(
+        prompt=prompt,
+        schema_cls=CampaignRules,
+        system_prompt="You are a precise campaign rule extractor outputting CampaignRules JSON.",
+        temperature=0.1,
+    )
+    if parsed is None:
+        return fallback
 
-        prompt = (
-            "Ekstrak seluruh ketentuan campaign berikut menjadi JSON terstruktur sesuai schema.\n"
-            f"Mode diminta user: {requested_mode}\n"
-            f"File logo PNG tersedia di Drive: {logo_list}\n"
-            f"Pilihan color LUT tersedia: {lut_list}\n"
-            "Aturan:\n"
-            "- Ambil semua hashtag wajib (#...) dan mention wajib (@...). Jangan masukkan #clip/#thread/#both.\n"
-            "- Ambil kata terlarang jika disebutkan.\n"
-            "- Pilih watermark_filename dari daftar logo jika tersedia.\n"
-            "- Pilih preferred_lut paling cocok dengan nuansa campaign.\n\n"
-            f"TEKS BRIEF:\n{corpus[:18000]}"
-        )
-
-        for model_name in GEMINI_MODELS:
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=CampaignRules,
-                        temperature=0.1,
-                    ),
-                )
-                if resp.text:
-                    parsed = CampaignRules.model_validate_json(resp.text)
-                    if requested_mode in {"clip", "thread", "both"}:
-                        parsed.mode = requested_mode
-                    elif parsed.mode not in {"clip", "thread", "both"}:
-                        parsed.mode = fallback.mode
-                    if not parsed.watermark_filename and logo_files:
-                        parsed.watermark_filename = logo_files[0].name
-                    if available_luts and parsed.preferred_lut not in available_luts:
-                        parsed.preferred_lut = fallback.preferred_lut
-                    # Guarantee explicit #hashtags and @mentions from documents are never dropped
-                    for h in fallback.required_hashtags:
-                        if h.lower() not in {x.lower() for x in parsed.required_hashtags}:
-                            parsed.required_hashtags.append(h)
-                    for m in fallback.required_mentions:
-                        if m.lower() not in {x.lower() for x in parsed.required_mentions}:
-                            parsed.required_mentions.append(m)
-                    for bad in fallback.forbidden_words:
-                        if bad.lower() not in {x.lower() for x in parsed.forbidden_words}:
-                            parsed.forbidden_words.append(bad)
-                    return parsed
-            except Exception as exc:
-                logger.warning("Gemini rule parser failed on %s (%s)", model_name, type(exc).__name__)
-    except Exception as exc:
-        logger.warning("Gemini client unavailable (%s), using heuristic rules", type(exc).__name__)
-
-    return fallback
+    if requested_mode in {"clip", "thread", "both", "multi_clip", "campaign"}:
+        parsed.mode = requested_mode
+    elif parsed.mode not in {"clip", "thread", "both", "multi_clip", "campaign"}:
+        parsed.mode = fallback.mode
+    if not parsed.watermark_filename and logo_files:
+        parsed.watermark_filename = logo_files[0].name
+    if available_luts and parsed.preferred_lut not in available_luts:
+        parsed.preferred_lut = fallback.preferred_lut
+    for h in fallback.required_hashtags:
+        if h.lower() not in {x.lower() for x in parsed.required_hashtags}:
+            parsed.required_hashtags.append(h)
+    for m in fallback.required_mentions:
+        if m.lower() not in {x.lower() for x in parsed.required_mentions}:
+            parsed.required_mentions.append(m)
+    for bad in fallback.forbidden_words:
+        if bad.lower() not in {x.lower() for x in parsed.forbidden_words}:
+            parsed.forbidden_words.append(bad)
+    return parsed

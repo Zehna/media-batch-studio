@@ -1,0 +1,16 @@
+{
+  "name": "split_screen_proof",
+  "default_palette": "ugc_slate_yellow",
+  "default_font_pairing": "bold_ugc_impact",
+  "zoom_scale": 1.05,
+  "cut_rhythm_sec": 2.5,
+  "grain_strength": 2,
+  "vignette_rad": "PI/12",
+  "subtitle_font_size": 48,
+  "subtitle_case": "title",
+  "broll_mode": "pip",
+  "use_spec_badge": true,
+  "use_lower_third": false,
+  "sfx_gain_db": -17.0,
+  "hyperframes_caption_component": "caption-pill-karaoke"
+}

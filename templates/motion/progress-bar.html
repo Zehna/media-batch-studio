@@ -1,0 +1,36 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .pbar-track {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1080px;
+      height: 5px;
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .pbar-fill {
+      width: 1080px;
+      height: 5px;
+      transform-origin: left center;
+      background: __ACCENT_HEX__;
+    }
+  </style>
+  <div id="root" data-composition-id="progress-bar" data-width="1080" data-height="1920">
+    <div id="pbar-clip" class="clip pbar-track" data-start="0" data-duration="__DUR__">
+      <div id="pbar-fill" class="pbar-fill"></div>
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const fill = document.getElementById("pbar-fill");
+    if (fill && vars.accentColor) fill.style.background = vars.accentColor;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#pbar-fill", { scaleX: 0 }, { scaleX: 1, duration: __DUR__, ease: "none" }, 0);
+    window.__timelines["progress-bar"] = tl;
+  </script>
+</template>

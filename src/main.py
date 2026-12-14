@@ -10,10 +10,11 @@ import sys
 import threading
 from pathlib import Path
 
+from plugins.publishers.registry import dispatch_publish_webhook
 from src.director import direct_video_cues, transcribe_words
-from src.drive_loader import load_drive_assets
 from src.editor.broll_fetcher import fetch_and_prepare_broll
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
+from src.editor.hyperframes_builder import render_clip_dual_engine
 from src.editor.kinetic_captions import generate_kinetic_ass
 from src.editor.master_render import master_render_clip
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
@@ -23,7 +24,9 @@ from src.editor.smart_crop import (
     smart_reframe_video,
 )
 from src.models import BRollCue, SfxCue, ZoomCue
-from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES
+from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES, get_archetype, get_font_pairing, get_palette
+from src.stt_router import transcribe_audio_smart
+from src.unified_loader import unified_load_assets
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
 from src.publishers.notifier import (
     ProgressTracker,
@@ -143,10 +146,15 @@ def run_pipeline(
     results: dict = {"dry_run": dry_run, "published": {}, "errors": []}
 
     try:
-        # 2. Ingest Drive assets (including nested links in brief_text / Google Docs)
+        # 2. Ingest assets (Google Drive/Docs/ZIP, direct MP4, yt-dlp YT/TikTok/IG, or staging-inputs)
         cur_stage, cur_pct = 1, 28
         tracker.update(cur_stage, cur_pct, detail="Mengunduh brief & video...", eta_hint="~2 menit")
-        assets = load_drive_assets(drive_url, workdir, extra_text=brief_text)
+        assets = unified_load_assets(
+            source_url=drive_url,
+            workdir=workdir,
+            extra_text=brief_text,
+            staging_asset=os.getenv("STAGING_ASSET", ""),
+        )
 
         # 3. Layer 1: Campaign Rule Extractor
         cur_stage, cur_pct = 2, 38
@@ -184,7 +192,11 @@ def run_pipeline(
                     else "Transkripsi audio Whisper..."
                 )
                 tracker.update(cur_stage, cur_pct, detail=detail_whisper, eta_hint=eta_whisper)
-                words = transcribe_words(main_video, total_duration=info.duration, workdir=workdir)
+                words = transcribe_audio_smart(
+                    main_video,
+                    total_duration=info.duration,
+                    workdir=workdir,
+                )
         elif rules.mode in {"clip", "both"}:
             raise FileNotFoundError(
                 "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
@@ -258,7 +270,16 @@ def run_pipeline(
 
             # Re-transcribe final cut dialogue for millisecond-accurate kinetic captions
             cut_info = probe_media(cut_segment)
-            cut_words = transcribe_words(cut_segment) if cut_info.has_audio else []
+            cut_words = (
+                transcribe_audio_smart(
+                    cut_segment,
+                    total_duration=cut_info.duration,
+                    workdir=stage_dir,
+                    prefer_local_precision=True,
+                )
+                if cut_info.has_audio
+                else []
+            )
 
             # Smart 9:16 active speaker framing + snap-cuts + punch-in zoom
             cur_stage, cur_pct = 4, 72
@@ -274,9 +295,9 @@ def run_pipeline(
             # Fetch portrait B-Roll
             brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0)
 
-            archetype = ARCHETYPES[cue_sheet.archetype]
-            palette = PALETTES[cue_sheet.palette_name]
-            pairing = FONT_PAIRINGS[cue_sheet.font_pairing]
+            archetype = get_archetype(cue_sheet.archetype)
+            palette = get_palette(cue_sheet.palette_name)
+            pairing = get_font_pairing(cue_sheet.font_pairing)
             active_accent = rules.accent_color_hex.strip() or palette.accent_10
 
             # Anti-Double-Subtitle check + Clean Editorial ASS Captions
@@ -301,10 +322,13 @@ def run_pipeline(
 
             cur_stage, cur_pct = 5, 84
             tracker.update(cur_stage, cur_pct, detail="Render 60-30-10, Hook, Captions & -14 LUFS...", eta_hint="~20 detik")
-            master_render_clip(
+            export_editable = os.getenv("EXPORT_EDITABLE", "").strip().lower() in {"1", "true", "yes"}
+            cue_sheet.render_engine = os.getenv("RENDER_ENGINE", "auto") if os.getenv("RENDER_ENGINE") in {"auto", "ffmpeg", "hyperframes"} else "auto"
+            final_mp4, used_engine, editable_zip = render_clip_dual_engine(
                 reframed_video=reframed_segment,
                 ass_path=final_ass_path,
                 cue_sheet=cue_sheet,
+                words=cut_words,
                 assets_dir=assets_dir,
                 workdir=stage_dir,
                 output_mp4=final_mp4,
@@ -313,7 +337,14 @@ def run_pipeline(
                 bgm_path=bgm_path,
                 accent_hex=active_accent,
                 sfx_cues=remapped_sfx,
+                split_screen=crop_res.used_split_screen,
+                pipeline_mode=rules.mode,
+                export_editable=export_editable,
             )
+            results["used_engine"] = used_engine
+            if editable_zip and editable_zip.exists() and output_dir is not None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(editable_zip, output_dir / editable_zip.name)
 
             cur_stage, cur_pct = 6, 94
             tracker.update(cur_stage, cur_pct, detail="Pre-Flight Validator & kirim hasil...", eta_hint="Hampir selesai")
@@ -344,6 +375,7 @@ def run_pipeline(
                         + f"\n\nDraft caption:\n{cue_sheet.caption_draft}",
                     )
             elif not dry_run:
+                dispatch_publish_webhook(final_mp4, cue_sheet.caption_draft, report.model_dump())
                 links: list[str] = []
                 if "ig_reels" in rules.platform_targets and is_ig_configured():
                     try:
@@ -477,14 +509,15 @@ def main() -> int:
     parser.add_argument("--skip-security", action="store_true")
     args = parser.parse_args()
 
-    if not args.drive_url.strip():
-        print("Error: DRIVE_URL is required.", file=sys.stderr)
+    if not args.drive_url.strip() and not os.getenv("SOURCE_URL", "").strip() and not os.getenv("STAGING_ASSET", "").strip():
+        print("Error: DRIVE_URL or SOURCE_URL is required.", file=sys.stderr)
         return 2
 
     out_dir = Path(args.output_dir) if args.output_dir else None
+    src_val = args.drive_url.strip() or os.getenv("SOURCE_URL", "").strip()
     try:
         res = run_pipeline(
-            drive_url=args.drive_url.strip(),
+            drive_url=src_val,
             brief_text=args.brief,
             chat_id=args.chat_id.strip(),
             mode=args.mode.strip() or "auto",

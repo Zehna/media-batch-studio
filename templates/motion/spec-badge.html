@@ -1,0 +1,62 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFBodyFont";
+      src: url("assets/fonts/body.ttf") format("truetype");
+      font-weight: 600;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .spec-wrap {
+      position: absolute;
+      left: 65px;
+      top: 415px;
+    }
+    .spec-card {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 24px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #FFFFFF;
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+    .spec-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #38BDF8;
+      flex-shrink: 0;
+    }
+  </style>
+  <div id="root" data-composition-id="spec-badge" data-width="1080" data-height="1920">
+    <div id="spec-badge-clip" class="clip spec-wrap" data-start="0" data-duration="__SPEC_DUR__">
+      <div id="spec-badge-card" class="spec-card">
+        <span id="spec-badge-dot" class="spec-dot"></span>
+        <span id="spec-badge-text" data-var-text="specText">__SPEC_TEXT__</span>
+      </div>
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const card = document.getElementById("spec-badge-card");
+    const dot = document.getElementById("spec-badge-dot");
+    if (card && vars.bgColor) card.style.background = vars.bgColor;
+    if (dot && vars.accentColor) dot.style.background = vars.accentColor;
+    const dur = __SPEC_DUR__;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#spec-badge-card", { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: 0.16, ease: "power3.out" }, 0);
+    tl.fromTo("#spec-badge-card", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, Math.max(0.2, dur - 0.20));
+    window.__timelines["spec-badge"] = tl;
+  </script>
+</template>

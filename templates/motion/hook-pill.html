@@ -1,0 +1,63 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFHookFont";
+      src: url("assets/fonts/hook.ttf") format("truetype");
+      font-weight: 700;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .hook-stage {
+      position: absolute;
+      left: 65px;
+      top: 280px;
+      width: 835px;
+      display: flex;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .hook-pill {
+      max-width: 820px;
+      padding: 20px 36px;
+      border-radius: 14px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 2px solid rgba(255, 255, 255, 0.18);
+      color: #FFFFFF;
+      font-family: "HFHookFont", "Playfair Display", "Montserrat", sans-serif;
+      font-size: 56px;
+      font-weight: 700;
+      line-height: 1.15;
+      text-align: center;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+  </style>
+  <div id="root" data-composition-id="hook-pill" data-width="1080" data-height="1920">
+    <div id="hook-pill-wrap" class="clip hook-stage" data-start="0" data-duration="__HOOK_DUR__" data-layout-allow-overflow>
+      <div id="hook-pill-card" class="hook-pill" data-var-text="hookText">__HOOK_TEXT__</div>
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const card = document.getElementById("hook-pill-card");
+    if (card && vars.bgColor) card.style.background = vars.bgColor;
+    const dur = __HOOK_DUR__;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(
+      "#hook-pill-card",
+      { opacity: 0, y: 26 },
+      { opacity: 1, y: 0, duration: 0.18, ease: "power4.out" },
+      0
+    );
+    tl.fromTo(
+      "#hook-pill-card",
+      { opacity: 1, y: 0 },
+      { opacity: 0, y: -10, duration: 0.20, ease: "power2.in", immediateRender: false },
+      Math.max(0.2, dur - 0.22)
+    );
+    window.__timelines["hook-pill"] = tl;
+  </script>
+</template>

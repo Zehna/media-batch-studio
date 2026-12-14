@@ -1,0 +1,1433 @@
+#!/usr/bin/env python3
+"""Fast, zero-lag backend CLI for ClipCloud Omalauncher app & widget."""
+
+from datetime import datetime, timezone
+import fcntl
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+import zipfile
+
+REPO = "Zehna/media-batch-studio"
+WORKFLOW_FILE = "dispatch-clipcloud.yml"
+TRACKED_WORKFLOWS = ("dispatch-clipcloud.yml", "pipeline.yml")
+CACHE_DIR = os.path.expanduser("~/.cache/clipcloud")
+PICK_DIR = os.path.join(CACHE_DIR, "picked")
+SHARED_DOWNLOADS = os.path.expanduser("~/Downloads")
+INBOX_DIR = "/sdcard/Download/ClipCloud/Inbox"
+OUT_BASE_DIR = "/sdcard/Download/ClipCloud"
+
+WORKER_FILE = os.path.join(CACHE_DIR, "worker.json")
+STATE_FILE = os.path.join(CACHE_DIR, "state.json")
+GH_CACHE_FILE = os.path.join(CACHE_DIR, "gh_cache.json")
+PREFS_FILE = os.path.join(CACHE_DIR, "prefs.json")
+SEEN_FILE = os.path.join(CACHE_DIR, "seen.json")
+QUEUE_FILE = os.path.join(CACHE_DIR, "queue.json")
+FOLDERS_FILE = os.path.join(CACHE_DIR, "folders.json")
+
+INBOX_LOCK = os.path.join(CACHE_DIR, "inbox.lock")
+DAEMON_LOCK = os.path.join(CACHE_DIR, "daemon.lock")
+QUEUE_LOCK = os.path.join(CACHE_DIR, "queue.lock")
+
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+BRIEF_EXTS = {".pdf", ".docx", ".txt", ".md"}
+VIDEO_URL_HINT_RE = re.compile(
+    r"https?://(?:(?:www\.|m\.|vm\.|vt\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|fb\.watch|facebook\.com|x\.com|twitter\.com)|(?:drive|docs)\.google\.com)/\S+"
+    r"|https?://\S+\.(?:mp4|mov|mkv|webm)(?:\?\S*)?",
+    re.IGNORECASE,
+)
+
+DEFAULT_PREFS = {
+    "autoInbox": True,
+    "pipeline_mode": "clip",
+    "mode": "viral",
+    "render_engine": "auto",
+    "motion_level": "clean",
+    "framing": "auto_asd",
+    "subtitle_style": "editorial",
+    "max_clips": "3",
+    "duration_preset": "standard",
+    "auto_hook": True,
+    "broll_enabled": True,
+    "dead_air_cut": True,
+    "export_editable": False,
+    "mirror_telegram": True,
+    "language": "auto",
+}
+
+
+def _ensure_dirs() -> None:
+    for d in (CACHE_DIR, PICK_DIR, SHARED_DOWNLOADS, INBOX_DIR, OUT_BASE_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+def _atomic_write_json(path: str, data) -> None:
+    _ensure_dirs()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _read_json(path: str, default):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return default
+
+
+def _get_gh_token() -> str:
+    hosts_path = os.path.expanduser("~/.config/gh/hosts.yml")
+    if os.path.exists(hosts_path):
+        try:
+            with open(hosts_path, "r", encoding="utf-8") as f:
+                txt = f.read()
+            m = re.search(r"oauth_token:\s*(\S+)", txt)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _gh_api(method: str, path: str, token: str, body: dict | None = None, timeout: int = 10):
+    url = f"https://api.github.com{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ClipCloud/2.0",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return resp.status, (json.loads(raw) if raw.strip() else {})
+
+
+def _load_prefs() -> dict:
+    prefs = dict(DEFAULT_PREFS)
+    val = _read_json(PREFS_FILE, {})
+    if isinstance(val, dict):
+        prefs.update(val)
+    return prefs
+
+
+def _save_prefs(updates: dict) -> dict:
+    prefs = _load_prefs()
+    prefs.update(updates)
+    _atomic_write_json(PREFS_FILE, prefs)
+    return prefs
+
+
+def _read_worker() -> dict:
+    val = _read_json(WORKER_FILE, None)
+    if isinstance(val, dict):
+        return val
+    return {
+        "busy": False,
+        "step": "idle",
+        "phase": "idle",
+        "progress": 0,
+        "detail": "",
+        "message": "Siap: Share video/link ke Omalauncher atau pilih dari Folder",
+        "ok": True,
+        "seq": 0,
+        "updatedAt": 0,
+    }
+
+
+def _write_worker(
+    busy: bool,
+    step: str,
+    message: str,
+    ok: bool = True,
+    progress: int = 0,
+    detail: str = "",
+    phase: str = "",
+    seq: int | None = None,
+) -> int:
+    cur = _read_worker()
+    next_seq = seq if seq is not None else int(cur.get("seq", 0)) + (
+        1 if step in ("picking", "uploading", "dispatching") else 0
+    )
+    data = {
+        "busy": busy,
+        "step": step,
+        "phase": phase or step,
+        "progress": max(0, min(100, int(progress))),
+        "detail": detail,
+        "message": message,
+        "ok": ok,
+        "seq": next_seq,
+        "updatedAt": int(time.time()),
+    }
+    _atomic_write_json(WORKER_FILE, data)
+    return next_seq
+
+
+def _fmt_ago(iso_str: str) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        diff = int((datetime.now(timezone.utc) - dt).total_seconds())
+        if diff < 60:
+            return "baru saja"
+        if diff < 3600:
+            return f"{diff // 60}m lalu"
+        if diff < 86400:
+            return f"{diff // 3600}j lalu"
+        return f"{diff // 86400}h lalu"
+    except Exception:
+        return ""
+
+
+def _compute_run_progress(run_id: str, status: str, conclusion: str, token: str) -> tuple[int, str]:
+    """Inspect per-job status of an active GitHub Actions run to compute accurate %."""
+    if status == "completed":
+        return (100, "Selesai") if conclusion == "success" else (100, f"Gagal ({conclusion or 'error'})")
+    if status == "queued":
+        return 8, "Menunggu runner GitHub..."
+
+    try:
+        _, jdata = _gh_api("GET", f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=30", token, timeout=7)
+        jobs = jdata.get("jobs", [])
+        if not jobs:
+            return 15, "Memulai job..."
+        total = len(jobs)
+        done = sum(1 for j in jobs if j.get("status") == "completed")
+        active_names = [j.get("name", "") for j in jobs if j.get("status") == "in_progress"]
+        # Weighted progress: prepare ~25%, renders ~65%, publish ~10%
+        pct = 15 + int(80 * (done + 0.35 * len(active_names)) / max(1, total))
+        pct = max(12, min(96, pct))
+        if active_names:
+            stage = active_names[0]
+            if len(active_names) > 1:
+                stage = f"{len(active_names)} klip dirender paralel"
+            detail = f"{done}/{total} job · {stage}"
+        else:
+            detail = f"{done}/{total} job selesai"
+        return pct, detail
+    except Exception:
+        return 35, "Memproses di GitHub Actions..."
+
+
+def _fetch_gh_state(force: bool = False) -> dict:
+    _ensure_dirs()
+    now = time.time()
+    cached = _read_json(GH_CACHE_FILE, {}) if os.path.exists(GH_CACHE_FILE) else {}
+    has_active = any(r.get("status") != "completed" for r in cached.get("runs", []))
+    ttl = 5 if has_active else 20
+    if cached and not force and (now - cached.get("fetchedAt", 0) < ttl):
+        return cached
+
+    token = _get_gh_token()
+    state = {
+        "fetchedAt": now,
+        "ghReady": bool(token),
+        "ghUser": cached.get("ghUser", ""),
+        "hasGroqSecret": cached.get("hasGroqSecret", False),
+        "hasGeminiSecret": cached.get("hasGeminiSecret", False),
+        "hasPixabaySecret": cached.get("hasPixabaySecret", False),
+        "hasOpenRouterSecret": cached.get("hasOpenRouterSecret", False),
+        "hasTelegramSecret": cached.get("hasTelegramSecret", False),
+        "hasCookiesSecret": cached.get("hasCookiesSecret", False),
+        "runs": cached.get("runs", []),
+    }
+
+    if not token:
+        _atomic_write_json(GH_CACHE_FILE, state)
+        return state
+
+    # 1. User login (cache login once for 10 min unless unknown)
+    if not state["ghUser"] or force:
+        try:
+            _, udata = _gh_api("GET", "/user", token, timeout=6)
+            if udata.get("login"):
+                state["ghReady"] = True
+                state["ghUser"] = udata["login"]
+        except Exception:
+            pass
+
+    # 2. Secrets check (refresh when force or not yet verified or every 60s)
+    if force or not cached or (now - cached.get("secretsCheckedAt", 0) > 60):
+        try:
+            _, sdata = _gh_api("GET", f"/repos/{REPO}/actions/secrets", token, timeout=6)
+            names = {s.get("name") for s in sdata.get("secrets", [])}
+            state["hasGroqSecret"] = "GROQ_API_KEY" in names
+            state["hasGeminiSecret"] = "GEMINI_API_KEY" in names
+            state["hasPixabaySecret"] = "PIXABAY_API_KEY" in names
+            state["hasOpenRouterSecret"] = "OPENROUTER_API_KEY" in names
+            state["hasTelegramSecret"] = "TELEGRAM_BOT_TOKEN" in names
+            state["hasCookiesSecret"] = "YT_COOKIES" in names
+            state["secretsCheckedAt"] = now
+        except Exception:
+            state["secretsCheckedAt"] = cached.get("secretsCheckedAt", 0)
+    else:
+        state["secretsCheckedAt"] = cached.get("secretsCheckedAt", now)
+
+    # 3. Workflow runs (sync both HP dispatch-clipcloud.yml and Telegram pipeline.yml)
+    try:
+        all_raw_runs = []
+        for wf in TRACKED_WORKFLOWS:
+            try:
+                _, rdata = _gh_api("GET", f"/repos/{REPO}/actions/workflows/{wf}/runs?per_page=6", token, timeout=7)
+                for r in rdata.get("workflow_runs", []):
+                    r["_wf"] = wf
+                    all_raw_runs.append(r)
+            except Exception:
+                pass
+        all_raw_runs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        mapped = []
+        for r in all_raw_runs[:10]:
+            rid = str(r.get("id", ""))
+            st = r.get("status", "")
+            conc = r.get("conclusion") or ""
+            local_dir = os.path.join(OUT_BASE_DIR, f"run_{rid}")
+            has_local = os.path.isdir(local_dir) and any(
+                fn.endswith(".mp4") for fn in os.listdir(local_dir)
+            )
+            has_zip = os.path.isdir(local_dir) and any(
+                fn.endswith(".zip") for fn in os.listdir(local_dir)
+            )
+            source_tag = "TG" if r.get("_wf") == "pipeline.yml" else "HP"
+            pct, stage_detail = _compute_run_progress(rid, st, conc, token)
+            if st != "completed":
+                label = f"{pct}% · {stage_detail}"
+            elif conc == "success":
+                label = "Selesai"
+            else:
+                label = f"Gagal ({conc or 'error'})"
+            mapped.append({
+                "id": rid,
+                "source": source_tag,
+                "title": r.get("display_title") or f"[{source_tag}] Run #{rid}",
+                "status": st,
+                "conclusion": conc,
+                "progress": pct,
+                "stageDetail": stage_detail,
+                "label": label,
+                "timeAgo": _fmt_ago(r.get("created_at", "")),
+                "url": r.get("html_url") or "",
+                "downloaded": has_local,
+                "hasEditableZip": has_zip,
+                "localDir": local_dir,
+            })
+        state["runs"] = mapped
+    except Exception:
+        pass
+
+    _atomic_write_json(GH_CACHE_FILE, state)
+    return state
+
+
+def _load_captions_map(local_dir: str) -> dict:
+    """Parse clips_summary.json if downloaded for 1-tap share copy, QA badge, and engine label."""
+    summary_path = os.path.join(local_dir, "clips_summary.json")
+    out = {}
+    data = _read_json(summary_path, {})
+    if isinstance(data, dict):
+        reports = data.get("reports", {})
+        for c in data.get("clips", []):
+            idx_raw = int(c.get("clip_index", -1))
+            prefix = f"clip_{idx_raw + 1:02d}_"
+            cap = (c.get("caption_draft") or c.get("caption") or "").strip()
+            title = (c.get("title") or c.get("hook_banner_text") or "").strip()
+            rep = reports.get(str(idx_raw), {}) if isinstance(reports, dict) else {}
+            out[prefix] = {
+                "caption": f"{title}\n\n{cap}".strip() if (title and title not in cap) else cap,
+                "qaPassed": rep.get("passed", True),
+                "engine": rep.get("used_engine", data.get("render_engine", "ffmpeg")),
+                "archetype": c.get("archetype", ""),
+            }
+    return out
+
+
+def _list_local_clips() -> list:
+    _ensure_dirs()
+    clips = []
+    cap_cache: dict[str, dict] = {}
+    for root, _, files in os.walk(OUT_BASE_DIR):
+        if os.path.abspath(root) == os.path.abspath(INBOX_DIR):
+            continue
+        has_zip = any(f.endswith(".zip") for f in files)
+        for fn in files:
+            if fn.lower().endswith(".mp4"):
+                full = os.path.join(root, fn)
+                try:
+                    st = os.stat(full)
+                    if root not in cap_cache:
+                        cap_cache[root] = _load_captions_map(root)
+                    meta = {"caption": "", "qaPassed": True, "engine": "ffmpeg", "archetype": ""}
+                    for pref, item_meta in cap_cache[root].items():
+                        if fn.startswith(pref):
+                            meta = item_meta
+                            break
+                    clips.append({
+                        "name": fn,
+                        "dirName": os.path.basename(root),
+                        "dirPath": root,
+                        "sizeMB": round(st.st_size / (1024 * 1024), 1),
+                        "path": full,
+                        "caption": meta["caption"],
+                        "qaPassed": meta["qaPassed"],
+                        "engine": meta["engine"],
+                        "archetype": meta["archetype"],
+                        "hasEditableZip": has_zip,
+                        "mtime": st.st_mtime,
+                    })
+                except OSError:
+                    pass
+    clips.sort(key=lambda c: c["mtime"], reverse=True)
+    return clips[:24]
+
+
+def _build_state_payload(gh_state: dict | None = None) -> dict:
+    _ensure_dirs()
+    if gh_state is None:
+        gh_state = _read_json(GH_CACHE_FILE, {})
+    worker = _read_worker()
+    local_clips = _list_local_clips()
+    prefs = _load_prefs()
+    queue = _read_json(QUEUE_FILE, [])
+    folders = _read_json(FOLDERS_FILE, {})
+    disk = shutil.disk_usage("/root")
+    runs = gh_state.get("runs", [])
+    active_runs = [r for r in runs if r.get("status") != "completed"]
+
+    payload = {
+        "repo": REPO,
+        "ghReady": gh_state.get("ghReady", False),
+        "ghUser": gh_state.get("ghUser", ""),
+        "hasGroqSecret": gh_state.get("hasGroqSecret", False),
+        "hasGeminiSecret": gh_state.get("hasGeminiSecret", False),
+        "hasPixabaySecret": gh_state.get("hasPixabaySecret", False),
+        "hasOpenRouterSecret": gh_state.get("hasOpenRouterSecret", False),
+        "hasTelegramSecret": gh_state.get("hasTelegramSecret", False),
+        "aiReady": bool(
+            gh_state.get("hasGroqSecret")
+            or gh_state.get("hasGeminiSecret")
+            or gh_state.get("hasOpenRouterSecret")
+        ),
+        "worker": worker,
+        "runs": runs,
+        "activeCount": len(active_runs),
+        "latestRun": runs[0] if runs else None,
+        "localClips": local_clips,
+        "prefs": prefs,
+        "queueCount": len(queue) if isinstance(queue, list) else 0,
+        "folders": folders if isinstance(folders, dict) else {},
+        "outDir": OUT_BASE_DIR,
+        "inboxDir": INBOX_DIR,
+        "shareDir": SHARED_DOWNLOADS,
+        "diskFreeMB": int(disk.free // (1024 * 1024)),
+        "updatedAt": int(time.time()),
+    }
+    _atomic_write_json(STATE_FILE, payload)
+    return payload
+
+
+def _spawn_detached(args: list) -> None:
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__)] + args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _ensure_inbox_daemon() -> None:
+    _ensure_dirs()
+    try:
+        fd = os.open(DAEMON_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        _spawn_detached(["_bg-inbox-daemon"])
+    except OSError:
+        pass
+
+
+def _scan_folders_data(include_omalauncher: bool = True) -> dict:
+    """Scan local video folders & omalauncher permitted folders quickly."""
+    _ensure_dirs()
+    groups = []
+
+    local_roots = [
+        ("📥 Inbox Auto", INBOX_DIR, "local"),
+        ("📤 Share Masuk", SHARED_DOWNLOADS, "local"),
+        ("🎬 Hasil Klip", OUT_BASE_DIR, "local"),
+        ("📂 Download Linux", "/sdcard/Download", "local"),
+        ("🎞️ Movies", "/sdcard/Movies", "local"),
+    ]
+    for label, path, kind in local_roots:
+        if not os.path.isdir(path):
+            continue
+        files = []
+        briefs = []
+        try:
+            for root, dirs, fnames in os.walk(path):
+                rel = os.path.relpath(root, path)
+                depth = 0 if rel == "." else rel.count(os.sep) + 1
+                if depth >= 2:
+                    dirs[:] = []
+                # Skip Inbox inside Hasil Klip
+                if os.path.abspath(path) == os.path.abspath(OUT_BASE_DIR) and os.path.basename(root) == "Inbox" and depth > 0:
+                    continue
+                for fn in sorted(fnames):
+                    full = os.path.join(root, fn)
+                    ext = os.path.splitext(fn)[1].lower()
+                    if os.path.isfile(full) and ext in VIDEO_EXTS:
+                        st = os.stat(full)
+                        if st.st_size >= 32_768:
+                            disp = fn if depth == 0 else f"{os.path.basename(root)}/{fn}"
+                            files.append({
+                                "name": disp,
+                                "source": full,
+                                "kind": kind,
+                                "sizeMB": round(st.st_size / (1024 * 1024), 1),
+                                "mtime": st.st_mtime,
+                            })
+                    elif os.path.isfile(full) and ext in BRIEF_EXTS and depth <= 1:
+                        briefs.append({"name": fn, "source": full, "kind": kind})
+        except OSError:
+            pass
+        files.sort(key=lambda x: x["mtime"], reverse=True)
+        groups.append({
+            "id": path,
+            "label": label,
+            "path": path,
+            "kind": kind,
+            "canOpenFiles": True,
+            "videoCount": len(files),
+            "briefCount": len(briefs),
+            "briefNames": [b["name"] for b in briefs[:5]],
+            "files": files[:30],
+        })
+
+    if include_omalauncher:
+        try:
+            fres = subprocess.run(["omalauncher", "folders"], capture_output=True, text=True, timeout=4)
+            if fres.returncode == 0:
+                for item in json.loads(fres.stdout or "[]"):
+                    fname = item.get("name", "")
+                    if not fname:
+                        continue
+                    ls_res = subprocess.run(["omalauncher", "ls", fname], capture_output=True, text=True, timeout=5)
+                    vfiles = []
+                    oma_briefs = []
+                    if ls_res.returncode == 0:
+                        for entry in json.loads(ls_res.stdout or "[]"):
+                            ename = entry.get("name", "")
+                            ext = os.path.splitext(ename)[1].lower()
+                            if not entry.get("dir") and ext in VIDEO_EXTS:
+                                vfiles.append({
+                                    "name": ename,
+                                    "source": f"{fname}/{ename}",
+                                    "kind": "omalauncher",
+                                    "sizeMB": round(int(entry.get("size", 0)) / (1024 * 1024), 1),
+                                    "mtime": int(entry.get("modified", 0)),
+                                })
+                            elif not entry.get("dir") and ext in BRIEF_EXTS:
+                                oma_briefs.append({"name": ename, "source": f"{fname}/{ename}", "kind": "omalauncher"})
+                    vfiles.sort(key=lambda x: x["mtime"], reverse=True)
+                    groups.append({
+                        "id": f"oma:{fname}",
+                        "label": f"📱 {fname}",
+                        "path": fname,
+                        "kind": "omalauncher",
+                        "canOpenFiles": False,
+                        "videoCount": len(vfiles),
+                        "briefCount": len(oma_briefs),
+                        "briefNames": [b["name"] for b in oma_briefs[:5]],
+                        "files": vfiles[:30],
+                    })
+        except Exception:
+            pass
+
+    data = {"groups": groups, "scannedAt": int(time.time())}
+    _atomic_write_json(FOLDERS_FILE, data)
+    return data
+
+
+def _extract_video_url_from_text_file(path: str) -> str | None:
+    try:
+        if os.path.getsize(path) > 4096:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read().strip()
+        if not content:
+            return None
+        m = VIDEO_URL_HINT_RE.search(content)
+        if m:
+            return m.group(0).rstrip(".,);]>'\"")
+    except Exception:
+        pass
+    return None
+
+
+def _is_candidate_file(folder: str, fname: str) -> tuple[bool, str]:
+    full = os.path.join(folder, fname)
+    if fname.startswith(".") or fname.endswith((".part", ".tmp", ".crdownload")):
+        return False, ""
+    if not os.path.isfile(full):
+        return False, ""
+    ext = os.path.splitext(fname)[1].lower()
+    if ext in VIDEO_EXTS:
+        try:
+            if os.path.getsize(full) >= 32_768:
+                return True, "video"
+        except OSError:
+            return False, ""
+    if ext == ".txt" and (fname.startswith("shared-") or os.path.abspath(folder) == os.path.abspath(INBOX_DIR)):
+        url = _extract_video_url_from_text_file(full)
+        if url:
+            return True, "url"
+    return False, ""
+
+
+def scan_and_dispatch_inbox(spawn_daemon: bool = True) -> dict:
+    _ensure_dirs()
+    prefs = _load_prefs()
+    if not prefs.get("autoInbox", True):
+        return {"autoInbox": False, "triggered": 0}
+    if spawn_daemon:
+        _ensure_inbox_daemon()
+
+    triggered = 0
+    try:
+        lock_fd = os.open(INBOX_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return {"autoInbox": True, "triggered": 0}
+
+    try:
+        seen = _read_json(SEEN_FILE, {})
+        if not isinstance(seen, dict):
+            seen = {}
+        now = int(time.time())
+        seen = {k: v for k, v in seen.items() if now - v.get("ts", now) < 7 * 86400}
+
+        candidates = []
+        for folder in (SHARED_DOWNLOADS, INBOX_DIR):
+            if not os.path.isdir(folder):
+                continue
+            for fn in os.listdir(folder):
+                ok, kind = _is_candidate_file(folder, fn)
+                if not ok:
+                    continue
+                full = os.path.join(folder, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                key = f"{os.path.abspath(full)}|{st.st_size}|{int(st.st_mtime)}"
+                if key in seen:
+                    continue
+                candidates.append((st.st_mtime, full, kind, key))
+
+        candidates.sort(key=lambda x: x[0])
+        if candidates:
+            _, full, kind, key = candidates[0]
+            seen[key] = {"status": "processing", "ts": now, "kind": kind}
+            _atomic_write_json(SEEN_FILE, seen)
+            _write_worker(
+                True, "uploading",
+                f"Auto-deteksi: {os.path.basename(full)}",
+                progress=5, detail="Menyiapkan file...", phase="upload",
+            )
+            _build_state_payload()
+            _spawn_detached(["_bg-auto-item", full, kind, key])
+            triggered = 1
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+    return {"autoInbox": True, "triggered": triggered}
+
+
+def _stream_upload_release_asset(local_path: str, asset_name: str, seq: int, queue_prefix: str = "") -> bool:
+    """Stream upload file in 256KB chunks directly to GitHub Releases API with live % & MB/s."""
+    token = _get_gh_token()
+    if not token:
+        _write_worker(False, "error", "Token GitHub tidak ditemukan.", ok=False, seq=seq)
+        return False
+
+    # 1. Ensure staging-inputs release exists
+    try:
+        _, rel = _gh_api("GET", f"/repos/{REPO}/releases/tags/staging-inputs", token, timeout=8)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            _, rel = _gh_api(
+                "POST", f"/repos/{REPO}/releases", token,
+                body={
+                    "tag_name": "staging-inputs",
+                    "name": "Staging Inputs",
+                    "body": "Temporary staging assets uploaded from phone for ClipCloud",
+                    "prerelease": True,
+                },
+                timeout=10,
+            )
+        else:
+            raise
+
+    upload_tpl = rel.get("upload_url", "")
+    upload_base = upload_tpl.split("{", 1)[0]
+    parsed = urllib.parse.urlparse(upload_base)
+    path_query = f"{parsed.path}?name={urllib.parse.quote(asset_name)}"
+
+    total_bytes = os.path.getsize(local_path)
+    total_mb = total_bytes / (1024 * 1024)
+    fname = os.path.basename(local_path)
+    label_prefix = f"{queue_prefix} " if queue_prefix else ""
+
+    conn = http.client.HTTPSConnection(parsed.netloc, timeout=60)
+    try:
+        conn.putrequest("POST", path_query)
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(total_bytes))
+        conn.putheader("Accept", "application/vnd.github+json")
+        conn.putheader("User-Agent", "ClipCloud/2.0")
+        conn.endheaders()
+
+        sent = 0
+        t0 = time.monotonic()
+        last_emit = 0.0
+        chunk_size = 262_144  # 256 KB
+        with open(local_path, "rb") as f:
+            while True:
+                buf = f.read(chunk_size)
+                if not buf:
+                    break
+                conn.send(buf)
+                sent += len(buf)
+                now = time.monotonic()
+                if (now - last_emit >= 0.4) or sent == total_bytes:
+                    elapsed = max(0.1, now - t0)
+                    speed_mb = (sent / (1024 * 1024)) / elapsed
+                    pct = int(sent * 100 / max(1, total_bytes))
+                    sent_mb = sent / (1024 * 1024)
+                    _write_worker(
+                        True,
+                        "uploading",
+                        f"{label_prefix}Mengunggah {fname}",
+                        progress=pct,
+                        detail=f"{sent_mb:.1f} / {total_mb:.1f} MB ({pct}%) · {speed_mb:.2f} MB/s",
+                        phase="upload",
+                        seq=seq,
+                    )
+                    last_emit = now
+
+        resp = conn.getresponse()
+        resp_body = resp.read().decode("utf-8", "replace")
+        if resp.status not in (200, 201):
+            _write_worker(
+                False, "error",
+                f"Upload gagal HTTP {resp.status}: {resp_body[:160]}",
+                ok=False, progress=0, seq=seq,
+            )
+            return False
+        return True
+    except Exception as e:
+        _write_worker(False, "error", f"Upload error: {e}", ok=False, progress=0, seq=seq)
+        return False
+    finally:
+        conn.close()
+
+
+def _download_release_for_run(run_id: str, seq: int | None = None) -> int:
+    """Stream download all assets of release clip-<run_id> with live % progress bar."""
+    token = _get_gh_token()
+    if not token:
+        _write_worker(False, "error", "Token GitHub tidak ditemukan.", ok=False, seq=seq)
+        return 0
+
+    dest = os.path.join(OUT_BASE_DIR, f"run_{run_id}")
+    os.makedirs(dest, exist_ok=True)
+    _write_worker(True, "downloading", f"Mengambil daftar file run #{run_id}...", progress=5, phase="download", seq=seq)
+
+    try:
+        _, rel = _gh_api("GET", f"/repos/{REPO}/releases/tags/clip-{run_id}", token, timeout=10)
+    except Exception as e:
+        _write_worker(False, "error", f"Release clip-{run_id} belum ada: {e}", ok=False, seq=seq)
+        return 0
+
+    assets = rel.get("assets", [])
+    total_all = sum(int(a.get("size", 0)) for a in assets) or 1
+    done_all = 0
+    mp4_count = 0
+    t0 = time.monotonic()
+    last_emit = 0.0
+
+    for idx, asset in enumerate(assets):
+        name = asset.get("name", f"file_{idx}")
+        a_id = asset.get("id")
+        a_url = f"https://api.github.com/repos/{REPO}/releases/assets/{a_id}"
+        req = urllib.request.Request(
+            a_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/octet-stream",
+                "User-Agent": "ClipCloud/2.0",
+            },
+        )
+        out_path = os.path.join(dest, name)
+        tmp_path = out_path + ".part"
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+            while True:
+                chunk = resp.read(262_144)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                done_all += len(chunk)
+                now = time.monotonic()
+                if (now - last_emit >= 0.35) or done_all >= total_all:
+                    pct = min(99, int(done_all * 100 / total_all))
+                    elapsed = max(0.1, now - t0)
+                    speed = (done_all / (1024 * 1024)) / elapsed
+                    _write_worker(
+                        True, "downloading",
+                        f"Mengunduh {idx + 1}/{len(assets)}: {name}",
+                        progress=pct,
+                        detail=f"{done_all / (1024 * 1024):.1f} / {total_all / (1024 * 1024):.1f} MB ({pct}%) · {speed:.2f} MB/s",
+                        phase="download",
+                        seq=seq,
+                    )
+                    last_emit = now
+        os.replace(tmp_path, out_path)
+        if name.endswith(".mp4"):
+            mp4_count += 1
+
+    _write_worker(
+        False, "done",
+        f"{mp4_count} klip siap di Download/ClipCloud/run_{run_id}",
+        ok=True, progress=100, detail="Selesai diunduh ke HP", phase="done", seq=seq,
+    )
+    gh = _fetch_gh_state(force=True)
+    _build_state_payload(gh)
+    subprocess.run(
+        ["omalauncher", "notify", "ClipCloud Selesai", f"{mp4_count} klip siap di Download/ClipCloud/run_{run_id}"],
+        capture_output=True,
+    )
+    return mp4_count
+
+
+def _trigger_workflow(fields: dict, seq: int | None = None, label: str = "Video") -> bool:
+    token = _get_gh_token()
+    gh = _fetch_gh_state(force=True)
+    if not (gh.get("hasGroqSecret") or gh.get("hasGeminiSecret") or gh.get("hasOpenRouterSecret")):
+        _write_worker(False, "error", "Pasang minimal 1 AI Key (Gemini / Groq / OpenRouter) di tab Setup!", ok=False, seq=seq)
+        _build_state_payload(gh)
+        return False
+
+    prev_ids = {r["id"] for r in gh.get("runs", [])}
+    try:
+        _gh_api(
+            "POST", f"/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches", token,
+            body={"ref": "main", "inputs": {k: str(v) for k, v in fields.items() if v != ""}},
+            timeout=12,
+        )
+    except Exception as e:
+        _write_worker(False, "error", f"Gagal trigger GitHub Actions: {e}", ok=False, seq=seq)
+        _build_state_payload(gh)
+        return False
+
+    cur_seq = _write_worker(
+        True, "running",
+        f"Diproses di Cloud: {label}",
+        progress=10, detail="Workflow dikirim ke GitHub Actions...", phase="cloud", seq=seq,
+    )
+    gh2 = _fetch_gh_state(force=True)
+    _build_state_payload(gh2)
+    _spawn_detached(["_bg-watch", json.dumps(list(prev_ids)), str(cur_seq)])
+    return True
+
+
+def _watch_latest_run(prev_ids: set, expected_seq: int) -> None:
+    target_id = ""
+    for _ in range(18):
+        time.sleep(2.5)
+        if int(_read_worker().get("seq", 0)) != expected_seq:
+            return
+        gh = _fetch_gh_state(force=True)
+        _build_state_payload(gh)
+        for r in gh.get("runs", []):
+            if r["id"] not in prev_ids:
+                target_id = r["id"]
+                break
+        if target_id:
+            break
+
+    if not target_id:
+        if int(_read_worker().get("seq", 0)) == expected_seq:
+            _write_worker(False, "queued", "Workflow dikirim ke GitHub Actions (cek tab Hasil).", ok=True, progress=15, phase="cloud", seq=expected_seq)
+            _build_state_payload()
+        return
+
+    for _ in range(180):  # up to ~36 min
+        if int(_read_worker().get("seq", 0)) != expected_seq:
+            return
+        gh = _fetch_gh_state(force=True)
+        run_obj = next((r for r in gh.get("runs", []) if r["id"] == target_id), None)
+        if run_obj:
+            if run_obj["status"] == "completed":
+                _build_state_payload(gh)
+                if run_obj["conclusion"] == "success":
+                    _download_release_for_run(target_id, seq=expected_seq)
+                else:
+                    _write_worker(
+                        False, "error",
+                        f"Run #{target_id} gagal ({run_obj['conclusion']})",
+                        ok=False, progress=0, detail="Cek log di tab Hasil", phase="error", seq=expected_seq,
+                    )
+                    _build_state_payload(gh)
+                    subprocess.run(
+                        ["omalauncher", "notify", "ClipCloud Gagal", f"Run #{target_id} gagal ({run_obj['conclusion']})."],
+                        capture_output=True,
+                    )
+                return
+            _write_worker(
+                True, "running",
+                f"Cloud Run #{target_id}",
+                progress=int(run_obj.get("progress", 25)),
+                detail=run_obj.get("stageDetail", "Memproses di GitHub Actions..."),
+                phase="cloud",
+                seq=expected_seq,
+            )
+            _build_state_payload(gh)
+        time.sleep(10)
+
+
+def _dispatch_inputs_from_prefs(prefs: dict, extra: dict) -> dict:
+    p_mode = prefs.get("pipeline_mode", "clip")
+    fields = {
+        "pipeline_mode": p_mode if p_mode in ("clip", "campaign") else "clip",
+        "mode": prefs.get("mode", "viral"),
+        "render_engine": prefs.get("render_engine", "auto"),
+        "motion_level": prefs.get("motion_level", "clean"),
+        "framing": prefs.get("framing", "auto_asd"),
+        "subtitle_style": prefs.get("subtitle_style", "editorial"),
+        "max_clips": str(prefs.get("max_clips", "3")),
+        "duration_preset": prefs.get("duration_preset", "standard"),
+        "auto_hook": "true" if prefs.get("auto_hook", True) else "false",
+        "broll_enabled": "true" if prefs.get("broll_enabled", True) else "false",
+        "dead_air_cut": "true" if prefs.get("dead_air_cut", True) else "false",
+        "export_editable": "true" if prefs.get("export_editable", False) else "false",
+        "mirror_telegram": "true" if prefs.get("mirror_telegram", True) else "false",
+        "language": prefs.get("language", "auto"),
+    }
+    fields.update(extra)
+    return fields
+
+
+def _collect_companion_briefs(source: str, kind: str) -> list[str]:
+    """Detect companion *.pdf/*.docx/*.txt/*.md briefs sitting beside a local/HP video."""
+    out: list[str] = []
+    if kind == "local" and os.path.exists(source):
+        folder = os.path.dirname(os.path.abspath(source))
+        try:
+            for fn in sorted(os.listdir(folder)):
+                ext = os.path.splitext(fn)[1].lower()
+                fp = os.path.join(folder, fn)
+                if os.path.isfile(fp) and ext in BRIEF_EXTS and os.path.getsize(fp) <= 10 * 1024 * 1024:
+                    out.append(fp)
+                    if len(out) >= 4:
+                        break
+        except OSError:
+            pass
+    return out
+
+
+def _upload_and_dispatch_one(source: str, kind: str, prefs: dict, delete_after: bool, queue_prefix: str = "") -> bool:
+    seq = _write_worker(
+        True, "uploading",
+        f"{queue_prefix} Menyiapkan {os.path.basename(source)}...".strip(),
+        progress=2, detail="Mempersiapkan file...", phase="upload",
+    )
+    _build_state_payload()
+
+    temp_files: list[str] = []
+    local_file = source
+    if kind == "omalauncher":
+        _write_worker(
+            True, "uploading",
+            f"{queue_prefix} Mengambil dari folder HP...".strip(),
+            progress=4, detail=source, phase="upload", seq=seq,
+        )
+        _build_state_payload()
+        os.makedirs(PICK_DIR, exist_ok=True)
+        dest_tmp = os.path.join(PICK_DIR, os.path.basename(source))
+        res = subprocess.run(["omalauncher", "get", source, dest_tmp], capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(dest_tmp):
+            _write_worker(False, "error", f"Gagal ambil {source}: {res.stderr[:140]}", ok=False, seq=seq)
+            _build_state_payload()
+            return False
+        local_file = dest_tmp
+        temp_files.append(dest_tmp)
+
+    briefs = _collect_companion_briefs(local_file, "local")
+    upload_path = local_file
+    ext = os.path.splitext(local_file)[1].lower() or ".mp4"
+    brief_snippet = ""
+    if briefs:
+        os.makedirs(PICK_DIR, exist_ok=True)
+        bundle_zip = os.path.join(PICK_DIR, f"bundle_{int(time.time())}.zip")
+        with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(local_file, os.path.basename(local_file))
+            for bp in briefs:
+                zf.write(bp, os.path.basename(bp))
+                if bp.lower().endswith((".txt", ".md")) and not brief_snippet:
+                    try:
+                        brief_snippet = open(bp, "r", encoding="utf-8", errors="ignore").read(2500).strip()
+                    except OSError:
+                        pass
+        upload_path = bundle_zip
+        ext = ".zip"
+        temp_files.append(bundle_zip)
+
+    asset_name = f"input_{int(time.time())}{ext}"
+    try:
+        ok_up = _stream_upload_release_asset(upload_path, asset_name, seq=seq, queue_prefix=queue_prefix)
+    finally:
+        for tf in temp_files:
+            if os.path.exists(tf):
+                try:
+                    os.remove(tf)
+                except OSError:
+                    pass
+
+    if not ok_up:
+        _build_state_payload()
+        return False
+
+    extra = {"staging_asset": asset_name}
+    if brief_snippet:
+        extra["brief_text"] = brief_snippet
+    if briefs and prefs.get("pipeline_mode", "clip") != "campaign":
+        extra["pipeline_mode"] = "campaign"
+
+    ok_run = _trigger_workflow(
+        _dispatch_inputs_from_prefs(prefs, extra),
+        seq=seq,
+        label=os.path.basename(source),
+    )
+    if ok_run and delete_after and os.path.exists(local_file):
+        try:
+            os.remove(local_file)
+        except OSError:
+            pass
+    return ok_run
+
+
+def _bg_auto_item(full_path: str, kind: str, seen_key: str) -> None:
+    prefs = _load_prefs()
+    seq = _write_worker(True, "uploading", f"Menyiapkan {os.path.basename(full_path)}...", progress=3, phase="upload")
+    _build_state_payload()
+
+    last_size = -1
+    for _ in range(25):
+        if not os.path.exists(full_path):
+            return
+        cur_size = os.path.getsize(full_path)
+        if cur_size > 0 and cur_size == last_size:
+            break
+        last_size = cur_size
+        time.sleep(0.8)
+
+    gh = _fetch_gh_state(force=True)
+    if not (gh.get("hasGroqSecret") or gh.get("hasGeminiSecret") or gh.get("hasOpenRouterSecret")):
+        _write_worker(False, "error", "File masuk terdeteksi, tapi AI Key (Gemini/Groq) belum disetel!", ok=False, seq=seq)
+        _build_state_payload(gh)
+        subprocess.run(
+            ["omalauncher", "notify", "ClipCloud Auto", "Pasang minimal 1 AI Key di tab Setup ClipCloud."],
+            capture_output=True,
+        )
+        seen = _read_json(SEEN_FILE, {})
+        if isinstance(seen, dict):
+            seen.pop(seen_key, None)
+            _atomic_write_json(SEEN_FILE, seen)
+        return
+
+    if kind == "url":
+        url = _extract_video_url_from_text_file(full_path)
+        if not url:
+            return
+        subprocess.run(["omalauncher", "notify", "ClipCloud Auto", "Link diterima -> diproses di GitHub Actions"], capture_output=True)
+        ok_run = _trigger_workflow(
+            _dispatch_inputs_from_prefs(prefs, {"source_url": url}),
+            seq=seq,
+            label="Link Video",
+        )
+        if ok_run:
+            try:
+                os.remove(full_path)
+            except OSError:
+                pass
+    else:
+        subprocess.run(
+            ["omalauncher", "notify", "ClipCloud Auto", f"Mengunggah {os.path.basename(full_path)} ke GitHub..."],
+            capture_output=True,
+        )
+        ok_run = _upload_and_dispatch_one(full_path, kind="local", prefs=prefs, delete_after=True)
+
+    seen = _read_json(SEEN_FILE, {})
+    if isinstance(seen, dict):
+        seen[seen_key] = {"status": "done" if ok_run else "failed", "ts": int(time.time())}
+        _atomic_write_json(SEEN_FILE, seen)
+
+
+def _bg_process_queue() -> None:
+    _ensure_dirs()
+    try:
+        fd = os.open(QUEUE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+
+    try:
+        prefs = _load_prefs()
+        total_initial = len(_read_json(QUEUE_FILE, []))
+        processed = 0
+        while True:
+            q = _read_json(QUEUE_FILE, [])
+            if not isinstance(q, list) or not q:
+                break
+            item = q.pop(0)
+            _atomic_write_json(QUEUE_FILE, q)
+            processed += 1
+            total_now = max(total_initial, processed + len(q))
+            prefix = f"[{processed}/{total_now}]" if total_now > 1 else ""
+            _upload_and_dispatch_one(
+                item["source"],
+                kind=item.get("kind", "local"),
+                prefs=prefs,
+                delete_after=False,
+                queue_prefix=prefix,
+            )
+            _build_state_payload()
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _enqueue_and_run(items: list[dict]) -> None:
+    if not items:
+        _write_worker(False, "idle", "Tidak ada video di folder tersebut.", ok=True)
+        _build_state_payload()
+        return
+    q = _read_json(QUEUE_FILE, [])
+    if not isinstance(q, list):
+        q = []
+    q.extend(items)
+    _atomic_write_json(QUEUE_FILE, q)
+    _write_worker(
+        True, "uploading",
+        f"Antrean {len(items)} video dimulai...",
+        progress=2, detail=os.path.basename(items[0]["source"]), phase="upload",
+    )
+    _build_state_payload()
+    _spawn_detached(["_bg-queue"])
+
+
+def _bg_inbox_daemon() -> None:
+    _ensure_dirs()
+    try:
+        fd = os.open(DAEMON_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+
+    last_gh_sync = 0.0
+    try:
+        while True:
+            prefs = _load_prefs()
+            if prefs.get("autoInbox", True):
+                scan_and_dispatch_inbox(spawn_daemon=False)
+
+            now = time.time()
+            cached = _read_json(GH_CACHE_FILE, {})
+            has_active = any(r.get("status") != "completed" for r in cached.get("runs", []))
+            interval = 8.0 if has_active else 22.0
+            if now - last_gh_sync >= interval:
+                gh = _fetch_gh_state(force=has_active)
+                _build_state_payload(gh)
+                last_gh_sync = now
+            time.sleep(2.5)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _bg_pick_upload() -> None:
+    _ensure_dirs()
+    prefs = _load_prefs()
+    gh = _fetch_gh_state(force=True)
+    if not (gh.get("hasGroqSecret") or gh.get("hasGeminiSecret") or gh.get("hasOpenRouterSecret")):
+        _write_worker(False, "error", "Pasang minimal 1 AI Key (Gemini/Groq) di tab Setup!", ok=False)
+        _build_state_payload(gh)
+        return
+
+    for f in os.listdir(PICK_DIR):
+        try:
+            os.remove(os.path.join(PICK_DIR, f))
+        except OSError:
+            pass
+
+    seq = _write_worker(True, "picking", "Memilih video dari galeri HP...", progress=2, phase="upload")
+    _build_state_payload(gh)
+    pick = subprocess.run(["omalauncher", "pick", PICK_DIR], capture_output=True, text=True)
+    if pick.returncode != 0:
+        _write_worker(False, "idle", "Pemilihan video dibatalkan.", ok=True, progress=0, seq=seq)
+        _build_state_payload(gh)
+        return
+
+    picked_files = [
+        os.path.join(PICK_DIR, f)
+        for f in os.listdir(PICK_DIR)
+        if os.path.isfile(os.path.join(PICK_DIR, f))
+    ]
+    if not picked_files:
+        _write_worker(False, "idle", "Tidak ada file video dipilih.", ok=True, progress=0, seq=seq)
+        _build_state_payload(gh)
+        return
+
+    _upload_and_dispatch_one(picked_files[0], kind="local", prefs=prefs, delete_after=True)
+
+
+def cmd_pulse() -> None:
+    """Fast heartbeat (<0.25s) reviving daemon & refreshing state/folders asynchronously."""
+    _ensure_dirs()
+    _ensure_inbox_daemon()
+    scan_and_dispatch_inbox(spawn_daemon=False)
+    gh = _read_json(GH_CACHE_FILE, {})
+    now = time.time()
+    if not gh or (now - gh.get("fetchedAt", 0) >= 18):
+        _spawn_detached(["_bg-refresh"])
+    if not os.path.exists(FOLDERS_FILE):
+        _spawn_detached(["_bg-scan-folders"])
+    payload = _build_state_payload(gh if gh else None)
+    print(json.dumps({"ok": True, "updatedAt": payload["updatedAt"]}))
+
+
+def cmd_set_secret(secret_name: str, key: str) -> None:
+    secret_name = secret_name.strip().upper()
+    key = key.strip()
+    allowed = {"GROQ_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "PIXABAY_API_KEY"}
+    if secret_name not in allowed:
+        _write_worker(False, "error", f"Secret {secret_name} tidak didukung.", ok=False)
+        _build_state_payload()
+        return
+
+    if secret_name == "GROQ_API_KEY" and (not key.startswith("gsk_") or len(key) < 20):
+        _write_worker(False, "error", "Format GROQ_API_KEY salah (harus diawali 'gsk_').", ok=False)
+        _build_state_payload()
+        return
+    if secret_name == "OPENROUTER_API_KEY" and (not key.startswith("sk-or-") or len(key) < 20):
+        _write_worker(False, "error", "Format OPENROUTER_API_KEY salah (harus diawali 'sk-or-').", ok=False)
+        _build_state_payload()
+        return
+
+    _write_worker(True, "checking", f"Menyimpan {secret_name}...", progress=45, phase="setup")
+    _build_state_payload()
+    if secret_name == "GROQ_API_KEY":
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {key}", "User-Agent": "ClipCloud/3.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+        except Exception as e:
+            _write_worker(False, "error", f"Groq Key ditolak: {e}", ok=False)
+            _build_state_payload()
+            return
+
+    res = subprocess.run(
+        ["gh", "secret", "set", secret_name, "-R", REPO],
+        input=key, text=True, capture_output=True, timeout=15,
+    )
+    if res.returncode != 0:
+        _write_worker(False, "error", f"Gagal simpan {secret_name}: {res.stderr[:160]}", ok=False)
+        _build_state_payload()
+        return
+
+    gh = _fetch_gh_state(force=True)
+    _write_worker(False, "done", f"{secret_name} valid & tersimpan di {REPO}!", ok=True, progress=100, phase="done")
+    _build_state_payload(gh)
+
+
+def cmd_open_editable(dir_path: str) -> None:
+    """Extract editable_project.zip in a run directory and open it in file manager."""
+    if not os.path.isdir(dir_path):
+        return
+    zips = sorted(f for f in os.listdir(dir_path) if f.endswith(".zip"))
+    if not zips:
+        subprocess.run(["omarchy-files", dir_path], capture_output=True)
+        return
+    extract_dir = os.path.join(dir_path, "editable_studio")
+    os.makedirs(extract_dir, exist_ok=True)
+    try:
+        with zipfile.ZipFile(os.path.join(dir_path, zips[0]), "r") as zf:
+            zf.extractall(extract_dir)
+    except Exception:
+        pass
+    subprocess.run(["omarchy-files", extract_dir], capture_output=True)
+    _write_worker(False, "done", f"Proyek HyperFrames diekstrak ke editable_studio/", ok=True, progress=100)
+    _build_state_payload()
+
+
+def cmd_set_groq_key(key: str) -> None:
+    cmd_set_secret("GROQ_API_KEY", key)
+
+
+def main() -> int:
+    action = sys.argv[1] if len(sys.argv) > 1 else "pulse"
+    if action == "pulse":
+        cmd_pulse()
+    elif action == "status":
+        gh = _fetch_gh_state(force=False)
+        print(json.dumps(_build_state_payload(gh), ensure_ascii=False))
+    elif action == "refresh":
+        _write_worker(True, "checking", "Menyinkronkan status GitHub & folder...", progress=30, phase="cloud")
+        _build_state_payload()
+        _spawn_detached(["_bg-refresh-all"])
+    elif action == "_bg-refresh":
+        gh = _fetch_gh_state(force=True)
+        _build_state_payload(gh)
+    elif action == "_bg-refresh-all":
+        gh = _fetch_gh_state(force=True)
+        _scan_folders_data(include_omalauncher=True)
+        _write_worker(False, "done", "Status GitHub & daftar folder diperbarui.", ok=True, progress=100, phase="done")
+        _build_state_payload(gh)
+    elif action == "scan-folders":
+        _write_worker(True, "checking", "Memindai folder video di HP...", progress=45, phase="scan")
+        _build_state_payload()
+        _spawn_detached(["_bg-scan-folders"])
+    elif action == "_bg-scan-folders":
+        _scan_folders_data(include_omalauncher=True)
+        cur = _read_worker()
+        if cur.get("step") == "checking":
+            _write_worker(False, "idle", "Daftar folder HP siap.", ok=True, progress=0)
+        _build_state_payload()
+    elif action == "_bg-inbox-daemon":
+        _bg_inbox_daemon()
+    elif action == "_bg-auto-item" and len(sys.argv) >= 5:
+        _bg_auto_item(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif action == "_bg-watch" and len(sys.argv) >= 4:
+        _watch_latest_run(set(json.loads(sys.argv[2])), int(sys.argv[3]))
+    elif action == "_bg-queue":
+        _bg_process_queue()
+    elif action == "send-file" and len(sys.argv) >= 4:
+        # send-file <source> <kind>
+        _enqueue_and_run([{"source": sys.argv[2], "kind": sys.argv[3]}])
+    elif action == "send-folder" and len(sys.argv) >= 3:
+        folder_id = sys.argv[2]
+        fdata = _read_json(FOLDERS_FILE, {})
+        groups = fdata.get("groups", []) if isinstance(fdata, dict) else []
+        target = next((g for g in groups if g.get("id") == folder_id), None)
+        if not target:
+            fdata = _scan_folders_data(include_omalauncher=True)
+            target = next((g for g in fdata.get("groups", []) if g.get("id") == folder_id), None)
+        items = [
+            {"source": f["source"], "kind": f["kind"]}
+            for f in (target.get("files", []) if target else [])
+        ]
+        _enqueue_and_run(items)
+    elif action == "dispatch" and len(sys.argv) >= 3:
+        url = sys.argv[2].strip()
+        if not url.startswith(("http://", "https://")):
+            _write_worker(False, "error", "Masukkan URL video yang valid (https://...)", ok=False)
+            _build_state_payload()
+            return 0
+        prefs = _load_prefs()
+        _write_worker(True, "dispatching", "Mengirim link ke GitHub Actions...", progress=15, phase="cloud")
+        _build_state_payload()
+        _spawn_detached(["_bg-dispatch-url", url, json.dumps(prefs)])
+    elif action == "_bg-dispatch-url" and len(sys.argv) >= 4:
+        url = sys.argv[2]
+        prefs = json.loads(sys.argv[3])
+        _trigger_workflow(
+            _dispatch_inputs_from_prefs(prefs, {"source_url": url}),
+            label="Link Video",
+        )
+    elif action == "pick-and-upload":
+        _write_worker(True, "picking", "Membuka pemilih file Android...", progress=2, phase="upload")
+        _build_state_payload()
+        _spawn_detached(["_bg-pick-upload"])
+    elif action == "_bg-pick-upload":
+        _bg_pick_upload()
+    elif action == "download-run" and len(sys.argv) >= 3:
+        _write_worker(True, "downloading", f"Menyiapkan unduhan run #{sys.argv[2]}...", progress=4, phase="download")
+        _build_state_payload()
+        _spawn_detached(["_bg-download", sys.argv[2]])
+    elif action == "_bg-download" and len(sys.argv) >= 3:
+        _download_release_for_run(sys.argv[2])
+    elif action == "open-editable" and len(sys.argv) >= 3:
+        cmd_open_editable(sys.argv[2])
+    elif action == "set-groq-key" and len(sys.argv) >= 3:
+        cmd_set_groq_key(sys.argv[2])
+    elif action == "set-secret" and len(sys.argv) >= 4:
+        cmd_set_secret(sys.argv[2], sys.argv[3])
+    elif action == "toggle-auto-inbox":
+        prefs = _load_prefs()
+        new_val = not bool(prefs.get("autoInbox", True))
+        _save_prefs({"autoInbox": new_val})
+        _write_worker(False, "idle", "Auto-Eksekusi Share: AKTIF" if new_val else "Auto-Eksekusi Share: NONAKTIF", ok=True)
+        _build_state_payload()
+    elif action == "cleanup-cache":
+        _ensure_dirs()
+        removed = 0
+        for fn in os.listdir(PICK_DIR):
+            try:
+                os.remove(os.path.join(PICK_DIR, fn))
+                removed += 1
+            except OSError:
+                pass
+        _write_worker(False, "done", f"Cache dibersihkan ({removed} file).", ok=True, progress=100)
+        _build_state_payload()
+    elif action == "prime":
+        gh = _fetch_gh_state(force=True)
+        _scan_folders_data(include_omalauncher=True)
+        _build_state_payload(gh)
+    else:
+        print("Unknown action", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

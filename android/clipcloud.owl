@@ -1,0 +1,1204 @@
+app "ClipCloud" {
+  meta {
+    description: "Auto-Clip, Face-Track 9:16 & Karaoke Subtitle di GitHub Actions tanpa membebani HP"
+    version: "2.0"
+    owl: 29
+  }
+  requires { pacman: ["github-cli", "python"] }
+  title: "ClipCloud"
+  edge: true
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs>
+      <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#151823"/>
+        <stop offset="100%" stop-color="#0B0D14"/>
+      </linearGradient>
+      <linearGradient id="cld" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#FFB347"/>
+        <stop offset="55%" stop-color="#FF7A00"/>
+        <stop offset="100%" stop-color="#E84A00"/>
+      </linearGradient>
+    </defs>
+    <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+    <circle cx="128" cy="128" r="88" fill="#FF7A00" opacity="0.14"/>
+    <path d="M74 176h112c24 0 42-18 42-41 0-21-15-38-35-41-6-26-29-45-57-45-31 0-56 23-59 53-22 3-39 21-39 43 0 18 15 31 36 31z" fill="#07080D" opacity="0.45" transform="translate(0, 8)"/>
+    <path d="M74 176h112c24 0 42-18 42-41 0-21-15-38-35-41-6-26-29-45-57-45-31 0-56 23-59 53-22 3-39 21-39 43 0 18 15 31 36 31z" fill="url(#cld)"/>
+    <path d="M112 102l48 28-48 28z" fill="#11131B"/>
+    <path d="M188 46l-10 22h16l-12 24 22-28h-16z" fill="#FFD400"/>
+  </svg>"""
+
+  // Reactive local file watches (0ms latency, no polling shell)
+  source st = file("~/.cache/clipcloud/state.json") json
+  source wk = file("~/.cache/clipcloud/worker.json") json
+  source pf = file("~/.cache/clipcloud/prefs.json") json
+  source fd = file("~/.cache/clipcloud/folders.json") json
+  // Lightweight background heartbeat every 25s
+  source hb = cmd("/usr/local/bin/clipcloud-ctl pulse") every 25s json timeout 15s
+
+  state tab = "create"
+  state openFolderId = ""
+  state urlInput = "" persist
+  state clipTemp = ""
+  state keyInput = ""
+  state mode = "viral" persist
+  state pipeMode = "clip" persist
+  state renderEng = "auto" persist
+  state motionLvl = "clean" persist
+  state framing = "auto_asd" persist
+  state subStyle = "editorial" persist
+  state maxClips = "3" persist
+  state durPreset = "standard" persist
+  state hookOn = true persist
+  state brollOn = true persist
+  state cutOn = true persist
+  state exportZip = false persist
+  state mirrorTg = true persist
+  state secretTarget = "GROQ_API_KEY"
+  state lang = "auto" persist
+  state localMsg = ""
+
+  on wk {
+    localMsg = ""
+  }
+
+  let ghReady = st.ghReady ?? false
+  let aiReady = st.aiReady ?? (st.hasGroqSecret ?? false)
+  let hasGroq = st.hasGroqSecret ?? false
+  let hasGemini = st.hasGeminiSecret ?? false
+  let hasPixabay = st.hasPixabaySecret ?? false
+  let hasOpenRouter = st.hasOpenRouterSecret ?? false
+  let autoInbox = pf.autoInbox ?? (st.prefs.autoInbox ?? true)
+  let workerBusy = wk.busy ?? false
+  let workerPct = wk.progress ?? 0
+  let workerDetail = wk.detail ?? ""
+  let workerPhase = wk.phase ?? "idle"
+  let workerMsg = localMsg != "" ? localMsg : (wk.message ?? "Siap: Share video/link ke Omalauncher atau pilih dari Folder")
+  let workerOk = wk.ok ?? true
+  let runs = st.runs ?? []
+  let activeCount = st.activeCount ?? 0
+  let localClips = st.localClips ?? []
+  let folderGroups = fd.groups ?? []
+  let selectedGroupList = folderGroups.filter(g => g.id == openFolderId)
+  let selectedGroup = len(selectedGroupList) > 0 ? selectedGroupList[0] : null
+
+  component Chip(label, active) {
+    Column {
+      padding: [10, 7]
+      radius: 8 * corners
+      background: active ? accent : surface
+      border: 1
+      borderColor: active ? accent : alpha(foreground, 0.16)
+      Text {
+        text: label
+        fontSize: 12
+        bold: active
+        color: active ? background : foreground
+      }
+    }
+  }
+
+  Column {
+    padding: [12, 8]
+    gap: 10
+    scroll: true
+
+    // Header + Live Loading Bar Card
+    Column {
+      fill: width
+      background: surface
+      border: 1
+      borderColor: workerBusy ? alpha(accent, 0.65) : (workerOk ? alpha(accent, 0.3) : alpha(red, 0.55))
+      radius: 12 * corners
+      padding: 12
+      gap: 7
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Text { text: "☁️ ClipCloud"; style: title; fontSize: 16; bold: true; weight: 1 }
+        if activeCount > 0 {
+          Column {
+            padding: [8, 4]
+            radius: 6 * corners
+            background: alpha(yellow, 0.2)
+            onTap: { haptic(); tab = "runs" }
+            Text { text: "⚡ ${activeCount} Aktif"; fontSize: 10; bold: true; color: yellow }
+          }
+        }
+        Column {
+          padding: [8, 4]
+          radius: 6 * corners
+          background: aiReady ? alpha(green, 0.2) : alpha(red, 0.2)
+          onTap: {
+            haptic()
+            tab = "setup"
+          }
+          Text {
+            text: aiReady ? (hasGroq && hasGemini ? "🔑 Dual AI OK" : (hasGemini ? "🔑 Gemini OK" : "🔑 AI OK")) : "⚠️ Setup Key"
+            fontSize: 11
+            bold: true
+            color: aiReady ? green : red
+          }
+        }
+      }
+
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Text {
+          text: workerMsg
+          fontSize: 11
+          bold: workerBusy
+          color: workerBusy ? foreground : (workerOk ? muted : red)
+          maxLines: 2
+          weight: 1
+        }
+        if workerBusy || workerPct > 0 {
+          Text {
+            text: "${workerPct}%"
+            fontSize: 11
+            font: mono
+            bold: true
+            color: workerBusy ? accent : (workerOk ? green : red)
+          }
+        }
+      }
+
+      if workerBusy || (workerPct > 0 && workerPct < 100) {
+        Progress {
+          value: workerPct
+          max: 100
+          color: workerPhase == "download" ? green : accent
+          track: alpha(foreground, 0.14)
+          animate value: spring()
+        }
+        if workerDetail != "" {
+          Text {
+            text: workerDetail
+            fontSize: 10
+            font: mono
+            style: muted
+            maxLines: 1
+          }
+        }
+      }
+    }
+
+    // Navigation Tabs (4 clean tabs)
+    Row {
+      fill: width
+      gap: 4
+      background: surface
+      padding: 4
+      radius: 10 * corners
+
+      Box {
+        weight: 1
+        align: center
+        padding: [4, 8]
+        radius: 8 * corners
+        background: tab == "create" ? accent : "transparent"
+        onTap: { haptic(); tab = "create"; localMsg = "" }
+        Text { text: "🎬 Buat"; fontSize: 11; bold: tab == "create"; color: tab == "create" ? background : foreground }
+      }
+      Box {
+        weight: 1
+        align: center
+        padding: [4, 8]
+        radius: 8 * corners
+        background: tab == "folders" ? accent : "transparent"
+        onTap: {
+          haptic()
+          tab = "folders"
+          localMsg = ""
+          if len(folderGroups) == 0 {
+            run("/usr/local/bin/clipcloud-ctl scan-folders")
+          }
+        }
+        Text { text: "📂 Folder"; fontSize: 11; bold: tab == "folders"; color: tab == "folders" ? background : foreground }
+      }
+      Box {
+        weight: 1
+        align: center
+        padding: [4, 8]
+        radius: 8 * corners
+        background: tab == "runs" ? accent : "transparent"
+        onTap: { haptic(); tab = "runs"; localMsg = "" }
+        Text { text: "☁️ Hasil"; fontSize: 11; bold: tab == "runs"; color: tab == "runs" ? background : foreground }
+      }
+      Box {
+        weight: 1
+        align: center
+        padding: [4, 8]
+        radius: 8 * corners
+        background: tab == "setup" ? accent : "transparent"
+        onTap: { haptic(); tab = "setup"; localMsg = "" }
+        Text { text: "⚙️ Setup"; fontSize: 11; bold: tab == "setup"; color: tab == "setup" ? background : foreground }
+      }
+    }
+
+    // TAB 1: BUAT / LINK + PRESET
+    if tab == "create" {
+      Row {
+        fill: width
+        background: autoInbox ? alpha(green, 0.12) : surface
+        border: 1
+        borderColor: autoInbox ? alpha(green, 0.4) : alpha(foreground, 0.16)
+        radius: 10 * corners
+        padding: [12, 9]
+        align: center
+        gap: 8
+        Column {
+          weight: 1
+          gap: 2
+          Text {
+            text: autoInbox ? "⚡ Auto-Eksekusi Share: AKTIF" : "⚡ Auto-Eksekusi Share: NONAKTIF"
+            fontSize: 12
+            bold: true
+            color: autoInbox ? green : muted
+          }
+          Text {
+            text: "Bagikan video/link via Share → Omalauncher, otomatis jalan ke cloud"
+            fontSize: 10
+            style: muted
+          }
+        }
+        Column {
+          padding: [10, 6]
+          radius: 7 * corners
+          background: autoInbox ? alpha(green, 0.25) : surface
+          onTap: {
+            haptic()
+            let nextAuto = !autoInbox
+            run("printf '%s' ${sh(toJson({autoInbox: nextAuto, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            localMsg = nextAuto ? "Auto-Eksekusi Share: AKTIF" : "Auto-Eksekusi Share: NONAKTIF"
+          }
+          Text {
+            text: autoInbox ? "ON" : "OFF"
+            fontSize: 11
+            bold: true
+            color: autoInbox ? green : muted
+          }
+        }
+      }
+
+      Column {
+        fill: width
+        background: surface
+        border: 1
+        borderColor: alpha(foreground, 0.14)
+        radius: 12 * corners
+        padding: 12
+        gap: 10
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Text { text: "Link Video (YT / TikTok / Drive / MP4)"; fontSize: 12; bold: true; weight: 1 }
+          Column {
+            padding: [10, 5]
+            radius: 6 * corners
+            background: alpha(accent, 0.2)
+            onTap: {
+              haptic()
+              clipTemp = paste()
+              let pasted = trim(clipTemp)
+              clipTemp = ""
+              if pasted != "" {
+                urlInput = pasted
+                localMsg = "Link ditempel dari clipboard"
+              } else {
+                localMsg = "Clipboard kosong"
+              }
+            }
+            Text { text: "📋 Paste"; fontSize: 11; bold: true; color: accent }
+          }
+        }
+
+        Column {
+          fill: width
+          background: background
+          border: 1
+          borderColor: alpha(foreground, 0.2)
+          radius: 8 * corners
+          padding: [10, 6]
+          Input {
+            text: urlInput
+            placeholder: "https://youtube.com/... atau tiktok.com/..."
+            underline: false
+            onChange: urlInput = value
+            onSubmit: urlInput = trim(value)
+          }
+        }
+
+        if urlInput != "" {
+          Row {
+            fill: width
+            justify: end
+            Text {
+              text: "✕ Hapus link"
+              fontSize: 11
+              color: muted
+              onTap: { urlInput = ""; localMsg = "" }
+            }
+          }
+        }
+      }
+
+      Text { text: "Pipeline & Render Engine (v3.0)"; fontSize: 11; style: muted; bold: true }
+      Flow {
+        fill: width
+        gap: 6
+        for pm in [
+          {id: "clip", label: "⚡ Multi-Clip"},
+          {id: "campaign", label: "📋 Campaign"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              pipeMode = pm.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pm.id, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: pm.label; active: pipeMode == pm.id }
+          }
+        }
+        for en in [
+          {id: "auto", label: "🧠 Hybrid Auto"},
+          {id: "ffmpeg", label: "🚀 FFmpeg Fast"},
+          {id: "hyperframes", label: "✨ HyperFrames"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              renderEng = en.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: en.id, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: en.label; active: renderEng == en.id }
+          }
+        }
+      }
+
+      Text { text: "Mode Konten AI (dipakai juga oleh Auto-Inbox & Folder)"; fontSize: 11; style: muted; bold: true }
+      Flow {
+        fill: width
+        gap: 6
+        for m in [
+          {id: "viral", label: "🔥 Viral"},
+          {id: "edukasi", label: "📚 Edukasi"},
+          {id: "lucu", label: "😂 Lucu"},
+          {id: "podcast", label: "🎙️ Podcast"},
+          {id: "sinematik", label: "🎬 Sinematik"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              mode = m.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: m.id, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: m.label; active: mode == m.id }
+          }
+        }
+      }
+
+      Text { text: "Framing & Crop"; fontSize: 11; style: muted; bold: true }
+      Flow {
+        fill: width
+        gap: 6
+        for f in [
+          {id: "auto_asd", label: "🎯 Auto ASD 9:16"},
+          {id: "split_screen", label: "👥 Split 50:50"},
+          {id: "blur_fit", label: "🌫️ Blur Fit 9:16"},
+          {id: "center_crop", label: "⬜ Tengah"},
+          {id: "original", label: "📺 Asli"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              framing = f.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: f.id, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: f.label; active: framing == f.id }
+          }
+        }
+      }
+
+      Text { text: "Gaya Subtitle & Motion UI"; fontSize: 11; style: muted; bold: true }
+      Flow {
+        fill: width
+        gap: 6
+        for s in [
+          {id: "editorial", label: "✨ Editorial 2026"},
+          {id: "karaoke", label: "⚡ Karaoke Pop"},
+          {id: "clean", label: "💬 Clean Box"},
+          {id: "classic", label: "📝 Klasik"},
+          {id: "none", label: "🚫 Off"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              subStyle = s.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: s.id, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: s.label; active: subStyle == s.id }
+          }
+        }
+        for ml in [
+          {id: "off", label: "Motion Off"},
+          {id: "clean", label: "Motion Clean"},
+          {id: "dynamic", label: "Dynamic"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              motionLvl = ml.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: ml.id, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: ml.label; active: motionLvl == ml.id }
+          }
+        }
+      }
+
+      Text { text: "Jumlah Klip, Durasi & Fitur Pro"; fontSize: 11; style: muted; bold: true }
+      Flow {
+        fill: width
+        gap: 6
+        for n in ["1", "3", "5", "8"] {
+          Column {
+            onTap: {
+              haptic()
+              maxClips = n
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: n, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: "${n} Klip"; active: maxClips == n }
+          }
+        }
+        for d in [
+          {id: "short", label: "20-45s"},
+          {id: "standard", label: "40-75s"},
+          {id: "long", label: "60-95s"}
+        ] {
+          Column {
+            onTap: {
+              haptic()
+              durPreset = d.id
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: d.id, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Chip { label: d.label; active: durPreset == d.id }
+          }
+        }
+        Column {
+          onTap: {
+            haptic()
+            let nextHook = !hookOn
+            hookOn = nextHook
+            run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: nextHook, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+          }
+          Chip { label: hookOn ? "✨ Hook ON" : "Hook OFF"; active: hookOn }
+        }
+        Column {
+          onTap: {
+            haptic()
+            let nb = !brollOn
+            brollOn = nb
+            run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: nb, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+          }
+          Chip { label: brollOn ? "🎞️ B-Roll ON" : "B-Roll OFF"; active: brollOn }
+        }
+        Column {
+          onTap: {
+            haptic()
+            let nc = !cutOn
+            cutOn = nc
+            run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: nc, export_editable: exportZip, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+          }
+          Chip { label: cutOn ? "✂️ Dead-Air ON" : "Dead-Air OFF"; active: cutOn }
+        }
+        Column {
+          onTap: {
+            haptic()
+            let nz = !exportZip
+            exportZip = nz
+            run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: nz, mirror_telegram: mirrorTg, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+          }
+          Chip { label: exportZip ? "📦 Open Studio ZIP" : "ZIP OFF"; active: exportZip }
+        }
+        Column {
+          onTap: {
+            haptic()
+            let nextLang = lang == "auto" ? "id" : (lang == "id" ? "en" : "auto")
+            lang = nextLang
+            run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: mirrorTg, language: nextLang}))} > ~/.cache/clipcloud/prefs.json")
+          }
+          Chip { label: lang == "auto" ? "🌐 Auto" : (lang == "id" ? "🇮🇩 ID" : "🇬🇧 EN"); active: lang != "auto" }
+        }
+      }
+
+      Box {
+        fill: width
+        padding: [14, 13]
+        radius: 10 * corners
+        align: center
+        background: !aiReady ? alpha(muted, 0.3) : accent
+        onTap: {
+          haptic("medium")
+          if !aiReady {
+            tab = "setup"
+            localMsg = "Pasang minimal 1 AI Key (Gemini/Groq) dulu di tab Setup"
+          } else if trim(urlInput) == "" {
+            localMsg = "Isi link video dulu atau pilih dari tab Folder"
+          } else {
+            localMsg = "Mengirim link ke GitHub Actions..."
+            run("/usr/local/bin/clipcloud-ctl dispatch ${sh(trim(urlInput))}")
+            tab = "runs"
+          }
+        }
+        Text {
+          text: "🚀 Generate (${pipeMode == "campaign" ? "Campaign" : "${maxClips} Klip"} · ${renderEng})"
+          fontSize: 13
+          bold: true
+          align: center
+          color: !aiReady ? foreground : background
+        }
+      }
+
+      Row {
+        fill: width
+        gap: 8
+        Box {
+          weight: 1
+          padding: [10, 11]
+          radius: 10 * corners
+          align: center
+          background: surface
+          border: 1
+          borderColor: alpha(accent, 0.5)
+          onTap: {
+            haptic()
+            tab = "folders"
+            if len(folderGroups) == 0 {
+              run("/usr/local/bin/clipcloud-ctl scan-folders")
+            }
+          }
+          Text { text: "📂 Pilih dari Folder"; fontSize: 12; bold: true; color: accent }
+        }
+        Box {
+          weight: 1
+          padding: [10, 11]
+          radius: 10 * corners
+          align: center
+          background: surface
+          border: 1
+          borderColor: alpha(foreground, 0.2)
+          onTap: {
+            haptic()
+            if !aiReady {
+              tab = "setup"
+              localMsg = "Pasang minimal 1 AI Key dulu"
+            } else if workerBusy {
+              tab = "runs"
+            } else {
+              localMsg = "Membuka pemilih file Android..."
+              run("/usr/local/bin/clipcloud-ctl pick-and-upload")
+              tab = "runs"
+            }
+          }
+          Text { text: "📁 Picker Galeri"; fontSize: 12; bold: true; color: foreground }
+        }
+      }
+    }
+
+    // TAB 2: FOLDER BROWSER & KIRIM FOLDER/FILE INSTAN
+    if tab == "folders" {
+      if selectedGroup != null {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Column {
+            padding: [10, 6]
+            radius: 8 * corners
+            background: surface
+            onTap: { haptic(); openFolderId = "" }
+            Text { text: "← Semua Folder"; fontSize: 11; bold: true; color: accent }
+          }
+          Text { text: selectedGroup.label; fontSize: 13; bold: true; maxLines: 1; weight: 1 }
+          if selectedGroup.canOpenFiles {
+            Column {
+              padding: [10, 6]
+              radius: 8 * corners
+              background: surface
+              onTap: {
+                haptic()
+                run("omarchy-files ${sh(selectedGroup.path)}")
+              }
+              Text { text: "📂 Files"; fontSize: 11; bold: true; color: accent }
+            }
+          }
+        }
+
+        if (selectedGroup.videoCount ?? 0) > 0 {
+          Box {
+            fill: width
+            padding: [12, 11]
+            radius: 10 * corners
+            align: center
+            background: accent
+            onTap: {
+              haptic("medium")
+              if !aiReady {
+                tab = "setup"
+                localMsg = "Pasang minimal 1 AI Key dulu"
+              } else {
+                localMsg = "Mengantrekan ${selectedGroup.videoCount} video dari folder..."
+                run("/usr/local/bin/clipcloud-ctl send-folder ${sh(selectedGroup.id)}")
+                tab = "runs"
+              }
+            }
+            Text {
+              text: "🚀 Kirim Semua Video di Folder Ini (${selectedGroup.videoCount})"
+              fontSize: 12
+              bold: true
+              align: center
+              color: background
+            }
+          }
+        }
+
+        if (selectedGroup.briefCount ?? 0) > 0 {
+          Row {
+            fill: width
+            padding: [10, 7]
+            radius: 8 * corners
+            background: alpha(green, 0.14)
+            border: 1
+            borderColor: alpha(green, 0.4)
+            gap: 8
+            Text { text: "📄 Brief terdeteksi otomatis: ${len(selectedGroup.briefNames ?? [])} dokumen (ikut terkirim saat Campaign)"; fontSize: 10; color: green; weight: 1 }
+          }
+        }
+
+        if len(selectedGroup.files ?? []) == 0 {
+          Column {
+            fill: width
+            padding: 16
+            radius: 10 * corners
+            background: surface
+            Text { text: "Belum ada file video (.mp4/.mov/.mkv) di folder ini."; style: muted; fontSize: 12 }
+          }
+        } else {
+          Column {
+            fill: width
+            gap: 6
+            for f in (selectedGroup.files ?? []) {
+              Row {
+                fill: width
+                padding: 10
+                radius: 9 * corners
+                background: surface
+                align: center
+                gap: 8
+                Column {
+                  weight: 1
+                  gap: 2
+                  Text { text: f.name; fontSize: 12; bold: true; maxLines: 1 }
+                  Text { text: "${f.sizeMB} MB · ${f.kind == "omalauncher" ? "Folder HP" : "Lokal"}"; style: muted; fontSize: 10 }
+                }
+                Column {
+                  padding: [10, 7]
+                  radius: 7 * corners
+                  background: alpha(accent, 0.22)
+                  onTap: {
+                    haptic()
+                    if !aiReady {
+                      tab = "setup"
+                      localMsg = "Pasang minimal 1 AI Key dulu"
+                    } else {
+                      localMsg = "Mengunggah ${f.name}..."
+                      run("/usr/local/bin/clipcloud-ctl send-file ${sh(f.source)} ${sh(f.kind)}")
+                      tab = "runs"
+                    }
+                  }
+                  Text { text: "⚡ Kirim"; fontSize: 11; bold: true; color: accent }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Text { text: "Folder Cepat & Video HP"; fontSize: 13; bold: true; weight: 1 }
+          Column {
+            padding: [10, 6]
+            radius: 8 * corners
+            background: surface
+            border: 1
+            borderColor: alpha(foreground, 0.2)
+            onTap: {
+              haptic()
+              localMsg = "Memindai folder HP..."
+              run("/usr/local/bin/clipcloud-ctl scan-folders")
+            }
+            Text { text: "🔄 Scan"; fontSize: 11; bold: true }
+          }
+        }
+
+        Text {
+          text: "Tap folder untuk lihat & kirim video satuan atau seluruh folder sekaligus tanpa picker."
+          fontSize: 11
+          style: muted
+        }
+
+        Column {
+          fill: width
+          gap: 8
+          for g in folderGroups {
+            Row {
+              fill: width
+              padding: 12
+              radius: 10 * corners
+              background: surface
+              border: 1
+              borderColor: (g.videoCount ?? 0) > 0 ? alpha(accent, 0.35) : alpha(foreground, 0.12)
+              align: center
+              gap: 8
+              Column {
+                weight: 1
+                gap: 2
+                onTap: { haptic(); openFolderId = g.id }
+                Text { text: g.label; fontSize: 13; bold: true; maxLines: 1 }
+                Text {
+                  text: "${g.videoCount ?? 0} video${(g.briefCount ?? 0) > 0 ? " · 📄 ${g.briefCount} brief" : ""} · ${g.path}"
+                  fontSize: 10
+                  style: muted
+                  maxLines: 1
+                }
+              }
+              if g.canOpenFiles {
+                Column {
+                  padding: [9, 6]
+                  radius: 7 * corners
+                  background: background
+                  border: 1
+                  borderColor: alpha(foreground, 0.16)
+                  onTap: {
+                    haptic()
+                    run("omarchy-files ${sh(g.path)}")
+                  }
+                  Text { text: "📂 Files"; fontSize: 11; color: foreground }
+                }
+              }
+              Column {
+                padding: [10, 6]
+                radius: 7 * corners
+                background: alpha(accent, 0.2)
+                onTap: { haptic(); openFolderId = g.id }
+                Text { text: "Buka ›"; fontSize: 11; bold: true; color: accent }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // TAB 3: RUNS & LOCAL CLIPS
+    if tab == "runs" {
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Text { text: "Riwayat GitHub Actions (${len(runs)})"; fontSize: 13; bold: true; weight: 1 }
+        Column {
+          padding: [10, 6]
+          radius: 8 * corners
+          background: surface
+          border: 1
+          borderColor: alpha(foreground, 0.2)
+          onTap: {
+            haptic()
+            run("/usr/local/bin/clipcloud-ctl refresh")
+          }
+          Text { text: "🔄 Refresh"; fontSize: 11; bold: true }
+        }
+      }
+
+      if len(runs) == 0 {
+        Column {
+          fill: width
+          padding: 16
+          radius: 10 * corners
+          background: surface
+          Text { text: "Belum ada proses di GitHub Actions. Mulai dari tab Buat, tab Folder, atau Share video ke Omalauncher."; style: muted; fontSize: 12 }
+        }
+      } else {
+        Column {
+          fill: width
+          gap: 8
+          for r in runs {
+            Column {
+              fill: width
+              padding: 12
+              radius: 10 * corners
+              background: surface
+              border: 1
+              borderColor: r.conclusion == "success" ? alpha(green, 0.4) : (r.status != "completed" ? alpha(yellow, 0.5) : alpha(foreground, 0.14))
+              gap: 6
+              Row {
+                fill: width
+                align: center
+                gap: 6
+                Column {
+                  padding: [6, 2]
+                  radius: 4 * corners
+                  background: (r.source ?? "HP") == "TG" ? alpha(accent, 0.2) : alpha(foreground, 0.12)
+                  Text { text: r.source ?? "HP"; fontSize: 9; bold: true; color: (r.source ?? "HP") == "TG" ? accent : foreground }
+                }
+                Text { text: r.title; fontSize: 12; bold: true; maxLines: 1; weight: 1 }
+                Text {
+                  text: r.label
+                  fontSize: 11
+                  bold: true
+                  color: r.conclusion == "success" ? green : (r.status != "completed" ? yellow : red)
+                }
+              }
+              if r.status != "completed" {
+                Progress {
+                  value: r.progress ?? 15
+                  max: 100
+                  color: yellow
+                  track: alpha(foreground, 0.14)
+                  animate value: spring()
+                }
+              }
+              Text { text: "Run #${r.id} · ${r.timeAgo}"; style: muted; fontSize: 11 }
+              Row {
+                fill: width
+                gap: 8
+                if r.conclusion == "success" {
+                  Box {
+                    weight: 1
+                    padding: [8, 7]
+                    radius: 7 * corners
+                    align: center
+                    background: r.downloaded ? alpha(green, 0.18) : accent
+                    onTap: {
+                      haptic()
+                      localMsg = "Mengunduh hasil run #${r.id}..."
+                      run("/usr/local/bin/clipcloud-ctl download-run ${sh(r.id)}")
+                    }
+                    Text {
+                      text: r.downloaded ? "⬇️ Unduh Ulang" : "⬇️ Simpan ke Download"
+                      fontSize: 11
+                      bold: true
+                      color: r.downloaded ? green : background
+                    }
+                  }
+                }
+                if r.downloaded {
+                  Column {
+                    padding: [10, 7]
+                    radius: 7 * corners
+                    background: background
+                    border: 1
+                    borderColor: alpha(foreground, 0.18)
+                    onTap: { haptic(); run("omarchy-files ${sh(r.localDir)}") }
+                    Text { text: "📂 Folder"; fontSize: 11; color: foreground }
+                  }
+                }
+                if r.hasEditableZip {
+                  Column {
+                    padding: [10, 7]
+                    radius: 7 * corners
+                    background: alpha(accent, 0.18)
+                    onTap: {
+                      haptic()
+                      localMsg = "Membuka proyek Open Studio ZIP..."
+                      run("/usr/local/bin/clipcloud-ctl open-editable ${sh(r.localDir)}")
+                    }
+                    Text { text: "📦 Studio"; fontSize: 11; bold: true; color: accent }
+                  }
+                }
+                if r.url != "" {
+                  Column {
+                    padding: [10, 7]
+                    radius: 7 * corners
+                    background: background
+                    border: 1
+                    borderColor: alpha(foreground, 0.18)
+                    onTap: { haptic(); url(r.url) }
+                    Text { text: "Log ↗"; fontSize: 11; color: foreground }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      Row {
+        fill: width
+        align: center
+        gap: 8
+        Text { text: "Klip Tersimpan di HP (${len(localClips)})"; fontSize: 13; bold: true; weight: 1 }
+        Column {
+          padding: [10, 6]
+          radius: 8 * corners
+          background: surface
+          onTap: { haptic(); run("omarchy-files /sdcard/Download/ClipCloud") }
+          Text { text: "📂 Buka Folder"; fontSize: 11; color: accent; bold: true }
+        }
+      }
+
+      if len(localClips) == 0 {
+        Text { text: "Belum ada klip di /sdcard/Download/ClipCloud."; style: muted; fontSize: 11 }
+      } else {
+        Column {
+          fill: width
+          gap: 6
+          for c in localClips {
+            Row {
+              fill: width
+              padding: 10
+              radius: 9 * corners
+              background: surface
+              align: center
+              gap: 8
+              Column {
+                weight: 1
+                gap: 2
+                onTap: { haptic(); run("omarchy-files ${sh(c.dirPath)}") }
+                Text { text: c.name; fontSize: 12; bold: true; maxLines: 1 }
+                Text {
+                  text: "${c.dirName} · ${c.sizeMB} MB · ${c.engine ?? "ffmpeg"}${c.qaPassed == false ? " · ⚠️ QA" : " · ✅ QA"}"
+                  style: muted
+                  fontSize: 10
+                }
+              }
+              Column {
+                padding: [10, 6]
+                radius: 7 * corners
+                background: alpha(accent, 0.2)
+                onTap: {
+                  haptic()
+                  if (c.caption ?? "") != "" {
+                    copy(c.caption)
+                    localMsg = "Caption disalin! Membuka Share..."
+                  }
+                  run("omalauncher share ${sh(c.path)}")
+                }
+                Text { text: (c.caption ?? "") != "" ? "🎵 Post" : "Bagikan ↗"; fontSize: 11; bold: true; color: accent }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // TAB 4: SETUP & API KEY
+    if tab == "setup" {
+      Column {
+        fill: width
+        padding: 12
+        radius: 12 * corners
+        background: surface
+        gap: 8
+        Text { text: "Cara Kirim Cepat Tanpa Ribet"; fontSize: 13; bold: true }
+        Text {
+          text: "• Share Langsung: Dari Galeri / Vidssave / YouTube → Bagikan → Omalauncher (otomatis terupload).\n• Kirim Folder: Buka tab 📂 Folder → pilih folder → Kirim satuan atau Semua Video sekaligus."
+          fontSize: 11
+          style: muted
+        }
+      }
+
+      Column {
+        fill: width
+        padding: 12
+        radius: 12 * corners
+        background: surface
+        gap: 8
+        Text { text: "Status Koneksi Cloud"; fontSize: 13; bold: true }
+        Row {
+          fill: width
+          Text { text: "GitHub CLI (${st.ghUser ?? "-"})"; fontSize: 12; weight: 1 }
+          Text { text: ghReady ? "✅ Terhubung" : "❌ Belum Login"; fontSize: 12; color: ghReady ? green : red }
+        }
+        Row {
+          fill: width
+          Text { text: "Repository"; fontSize: 12; weight: 1 }
+          Text { text: st.repo ?? "Zehna/media-batch-studio"; fontSize: 11; font: mono; color: accent }
+        }
+        Row {
+          fill: width
+          Text { text: "GEMINI_API_KEY"; fontSize: 12; weight: 1 }
+          Text { text: hasGemini ? "✅ Aktif" : "⬜ Opsional"; fontSize: 11; color: hasGemini ? green : muted }
+        }
+        Row {
+          fill: width
+          Text { text: "GROQ_API_KEY (Whisper Turbo)"; fontSize: 12; weight: 1 }
+          Text { text: hasGroq ? "✅ Aktif" : "⬜ Opsional"; fontSize: 11; color: hasGroq ? green : muted }
+        }
+        Row {
+          fill: width
+          Text { text: "OPENROUTER_API_KEY"; fontSize: 12; weight: 1 }
+          Text { text: hasOpenRouter ? "✅ Aktif" : "⬜ Opsional"; fontSize: 11; color: hasOpenRouter ? green : muted }
+        }
+        Row {
+          fill: width
+          Text { text: "PIXABAY_API_KEY (B-Roll)"; fontSize: 12; weight: 1 }
+          Text { text: hasPixabay ? "✅ Aktif" : "⬜ Openverse"; fontSize: 11; color: hasPixabay ? green : muted }
+        }
+        Row {
+          fill: width
+          align: center
+          Text { text: "Mirror Notif ke Telegram"; fontSize: 12; weight: 1 }
+          Column {
+            padding: [10, 5]
+            radius: 6 * corners
+            background: mirrorTg ? alpha(green, 0.2) : surface
+            onTap: {
+              haptic()
+              let nt = !mirrorTg
+              mirrorTg = nt
+              run("printf '%s' ${sh(toJson({autoInbox: autoInbox, pipeline_mode: pipeMode, mode: mode, render_engine: renderEng, motion_level: motionLvl, framing: framing, subtitle_style: subStyle, max_clips: maxClips, duration_preset: durPreset, auto_hook: hookOn, broll_enabled: brollOn, dead_air_cut: cutOn, export_editable: exportZip, mirror_telegram: nt, language: lang}))} > ~/.cache/clipcloud/prefs.json")
+            }
+            Text { text: mirrorTg ? "ON" : "OFF"; fontSize: 11; bold: true; color: mirrorTg ? green : muted }
+          }
+        }
+        Row {
+          fill: width
+          Text { text: "Sisa Ruang HP"; fontSize: 12; weight: 1 }
+          Text { text: "${st.diskFreeMB ?? 0} MB"; fontSize: 12; style: muted }
+        }
+      }
+
+      Column {
+        fill: width
+        padding: 12
+        radius: 12 * corners
+        background: surface
+        gap: 10
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Text { text: "🔑 Simpan API Secret ke GitHub"; fontSize: 13; bold: true; weight: 1 }
+          Column {
+            padding: [8, 5]
+            radius: 6 * corners
+            background: alpha(accent, 0.2)
+            onTap: { haptic(); url("https://console.groq.com/keys") }
+            Text { text: "Groq ↗"; fontSize: 11; bold: true; color: accent }
+          }
+        }
+        Flow {
+          fill: width
+          gap: 6
+          for sk in [
+            {id: "GROQ_API_KEY", label: "Groq"},
+            {id: "GEMINI_API_KEY", label: "Gemini"},
+            {id: "OPENROUTER_API_KEY", label: "OpenRouter"},
+            {id: "PIXABAY_API_KEY", label: "Pixabay"}
+          ] {
+            Column {
+              onTap: { haptic(); secretTarget = sk.id }
+              Chip { label: sk.label; active: secretTarget == sk.id }
+            }
+          }
+        }
+        Text {
+          text: "Key (${secretTarget}) disimpan terenkripsi ke GitHub Secrets ${st.repo ?? "Zehna/media-batch-studio"}."
+          fontSize: 11
+          style: muted
+        }
+        Column {
+          fill: width
+          background: background
+          border: 1
+          borderColor: alpha(foreground, 0.2)
+          radius: 8 * corners
+          padding: [10, 6]
+          Input {
+            text: keyInput
+            placeholder: "Tempel ${secretTarget}..."
+            password: true
+            underline: false
+            onChange: keyInput = value
+          }
+        }
+        Row {
+          fill: width
+          gap: 8
+          Box {
+            weight: 1
+            padding: [10, 10]
+            radius: 8 * corners
+            align: center
+            background: alpha(accent, 0.2)
+            onTap: {
+              haptic()
+              clipTemp = paste()
+              let k = trim(clipTemp)
+              clipTemp = ""
+              if k != "" {
+                localMsg = "Menyimpan ${secretTarget}..."
+                run("/usr/local/bin/clipcloud-ctl set-secret ${sh(secretTarget)} ${sh(k)}")
+                keyInput = ""
+              } else {
+                localMsg = "Clipboard kosong"
+              }
+            }
+            Text { text: "📋 Paste & Simpan"; fontSize: 12; bold: true; color: accent }
+          }
+          Box {
+            weight: 1
+            padding: [10, 10]
+            radius: 8 * corners
+            align: center
+            background: accent
+            onTap: {
+              haptic()
+              let k = trim(keyInput)
+              keyInput = ""
+              if k != "" {
+                localMsg = "Menyimpan ${secretTarget}..."
+                run("/usr/local/bin/clipcloud-ctl set-secret ${sh(secretTarget)} ${sh(k)}")
+              } else {
+                localMsg = "Ketik atau paste key dulu"
+              }
+            }
+            Text { text: "💾 Simpan Key"; fontSize: 12; bold: true; color: background }
+          }
+        }
+      }
+
+      Row {
+        fill: width
+        gap: 8
+        Box {
+          weight: 1
+          padding: [10, 10]
+          radius: 8 * corners
+          align: center
+          background: surface
+          onTap: { haptic(); url("https://github.com/Zehna/media-batch-studio/actions") }
+          Text { text: "🌐 GitHub Actions ↗"; fontSize: 11; bold: true }
+        }
+        Box {
+          weight: 1
+          padding: [10, 10]
+          radius: 8 * corners
+          align: center
+          background: surface
+          onTap: { haptic(); run("/usr/local/bin/clipcloud-ctl cleanup-cache") }
+          Text { text: "🧹 Bersihkan Cache"; fontSize: 11; bold: true }
+        }
+      }
+    }
+
+    Spacer { height: screenInset + 16 }
+  }
+}

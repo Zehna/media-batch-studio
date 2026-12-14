@@ -1,0 +1,38 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .pip-wrap {
+      position: absolute;
+      left: 560px;
+      top: 415px;
+      width: 340px;
+      height: 425px;
+      border-radius: 20px;
+      overflow: hidden;
+      border: 2px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 18px 36px rgba(0, 0, 0, 0.38);
+    }
+    .pip-media {
+      width: 340px;
+      height: 425px;
+      object-fit: cover;
+      display: block;
+    }
+  </style>
+  <div id="root" data-composition-id="broll-pip" data-width="1080" data-height="1920">
+    <div class="pip-wrap">
+      <video id="pip-vid" class="clip pip-media" muted playsinline data-start="0" data-duration="__BROLL_DUR__" src="__BROLL_SRC__" data-var-src="brollSrc"></video>
+    </div>
+  </div>
+  <script>
+    const dur = __BROLL_DUR__;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#pip-vid", { opacity: 0 }, { opacity: 1, duration: 0.22, ease: "power2.out" }, 0);
+    tl.fromTo("#pip-vid", { opacity: 1 }, { opacity: 0, duration: 0.22, ease: "power2.in", immediateRender: false }, Math.max(0.25, dur - 0.22));
+    window.__timelines["broll-pip"] = tl;
+  </script>
+</template>

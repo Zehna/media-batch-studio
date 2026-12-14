@@ -1,0 +1,44 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFBodyFont";
+      src: url("assets/fonts/body.ttf") format("truetype");
+      font-weight: 600;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .cap-group {
+      position: absolute;
+      left: 65px;
+      top: __CAP_TOP__px;
+      width: 835px;
+      text-align: center;
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: __FONT_SIZE__px;
+      font-weight: 600;
+      line-height: 1.25;
+      color: #FFFFFF;
+      text-shadow: 0 3px 0 #0F172A, 0 -2px 0 #0F172A, 2px 0 0 #0F172A, -2px 0 0 #0F172A, 0 4px 14px rgba(0, 0, 0, 0.55);
+      overflow: visible;
+    }
+    .cap-word {
+      display: inline-block;
+      margin: 0 6px;
+    }
+    .cap-kw {
+      color: __ACCENT_HEX__;
+    }
+  </style>
+  <div id="root" data-composition-id="captions" data-width="1080" data-height="1920">
+__CAPTION_GROUPS_HTML__
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+__CAPTION_TWEENS_JS__
+    window.__timelines["captions"] = tl;
+  </script>
+</template>

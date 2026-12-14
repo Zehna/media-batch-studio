@@ -1,0 +1,16 @@
+{
+  "name": "documentary_calm",
+  "default_palette": "warm_editorial",
+  "default_font_pairing": "swiss_documentary",
+  "zoom_scale": 1.05,
+  "cut_rhythm_sec": 4.0,
+  "grain_strength": 3,
+  "vignette_rad": "PI/10",
+  "subtitle_font_size": 46,
+  "subtitle_case": "sentence",
+  "broll_mode": "fullscreen",
+  "use_spec_badge": false,
+  "use_lower_third": true,
+  "sfx_gain_db": -18.0,
+  "hyperframes_caption_component": "caption-pill-karaoke"
+}

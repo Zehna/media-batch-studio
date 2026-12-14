@@ -1,0 +1,207 @@
+"""UnifiedLoader: Google Drive/Docs/ZIP + GitHub staging-inputs + yt-dlp (YT/TikTok/IG/X) + local folders."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from src.drive_loader import (
+    DriveAssets,
+    _classify_files,
+    _extract_safe_zips,
+    extract_drive_file_id,
+    extract_google_doc_id,
+    is_drive_folder_url,
+    load_drive_assets,
+)
+from src.security import REDACTOR
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class UnifiedAssets:
+    raw_dir: Path
+    video_title: str = "ClipCloud Video"
+    videos: list[Path] = field(default_factory=list)
+    brief_docs: list[Path] = field(default_factory=list)
+    logos: list[Path] = field(default_factory=list)
+    bgm_files: list[Path] = field(default_factory=list)
+
+
+def _is_direct_media_url(url: str) -> bool:
+    path_lower = urllib.parse.urlparse(url).path.lower()
+    return path_lower.endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"))
+
+
+def _is_google_url(url: str) -> bool:
+    return bool(
+        is_drive_folder_url(url)
+        or extract_google_doc_id(url)
+        or extract_drive_file_id(url)
+        or "drive.google.com" in url.lower()
+        or "docs.google.com" in url.lower()
+    )
+
+
+def _download_staging_release(
+    staging_asset: str,
+    repo: str,
+    dest_dir: Path,
+) -> tuple[Path, str]:
+    """Fetch staged archive or MP4 from GitHub release tag `staging-inputs` uploaded from phone."""
+    if not repo:
+        repo = os.getenv("GITHUB_REPOSITORY", "Zehna/media-batch-studio")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / Path(staging_asset).name
+    cmd = [
+        "gh",
+        "release",
+        "download",
+        "staging-inputs",
+        "-R",
+        repo,
+        "-p",
+        staging_asset,
+        "-O",
+        str(target),
+        "--clobber",
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return target, target.stem
+
+
+def _download_via_yt_dlp(
+    source_url: str,
+    dest_dir: Path,
+    cookies_path: str | None = None,
+) -> tuple[Path, str]:
+    """Download video from YouTube, TikTok, Instagram, Facebook, or X via yt-dlp."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_tpl = str(dest_dir / "downloaded.%(ext)s")
+    base_cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--print-json",
+        "-f",
+        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_tpl,
+    ]
+    if cookies_path and Path(cookies_path).is_file() and Path(cookies_path).stat().st_size > 0:
+        base_cmd.extend(["--cookies", cookies_path])
+
+    attempts = [
+        base_cmd + [source_url],
+        base_cmd + ["--extractor-args", "youtube:player_client=android,tv_simply,web_embedded", source_url],
+    ]
+    meta_title = "ClipCloud Video"
+    last_err = ""
+    for cmd in attempts:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        meta_title = json.loads(s).get("title") or meta_title
+                        break
+                    except json.JSONDecodeError:
+                        pass
+            break
+        last_err = (proc.stderr or proc.stdout or "").strip()
+    else:
+        raise RuntimeError(
+            "Gagal mengunduh video via yt-dlp. Gunakan link MP4/Drive/upload HP atau tambahkan secret YT_COOKIES. "
+            f"Detail: {REDACTOR.redact_text(last_err[-400:])}"
+        )
+
+    out_mp4 = dest_dir / "downloaded.mp4"
+    if not out_mp4.exists():
+        cands = sorted(p for p in dest_dir.glob("downloaded.*") if not p.name.endswith(".part"))
+        if not cands:
+            raise RuntimeError("yt-dlp selesai tetapi file output tidak ditemukan.")
+        out_mp4 = cands[0]
+    return out_mp4, meta_title
+
+
+def unified_load_assets(
+    source_url: str = "",
+    workdir: Path = Path("/tmp/job"),
+    extra_text: str = "",
+    staging_asset: str = "",
+    repo: str = "",
+    cookies_path: str | None = None,
+) -> UnifiedAssets:
+    """Unified media/brief loader across Drive, Docs, local paths, GitHub staging, direct MP4, and yt-dlp."""
+    src = (source_url or "").strip()
+    stg = (staging_asset or "").strip()
+    REDACTOR.register(src)
+    REDACTOR.register(extra_text)
+
+    input_dir = workdir / "input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    title = "Media Batch Studio"
+
+    if stg:
+        target, title = _download_staging_release(stg, repo, input_dir)
+        _extract_safe_zips(input_dir)
+        classified = _classify_files(input_dir)
+        if not classified.videos and target.exists():
+            classified.videos.append(target)
+        return UnifiedAssets(
+            raw_dir=classified.raw_dir,
+            video_title=title,
+            videos=classified.videos,
+            brief_docs=classified.brief_docs,
+            logos=classified.logos,
+            bgm_files=classified.bgm_files,
+        )
+
+    if src and (Path(src).exists() or _is_google_url(src)):
+        drv: DriveAssets = load_drive_assets(src, workdir, extra_text=extra_text)
+        if drv.videos:
+            title = drv.videos[0].stem
+        return UnifiedAssets(
+            raw_dir=drv.raw_dir,
+            video_title=title,
+            videos=drv.videos,
+            brief_docs=drv.brief_docs,
+            logos=drv.logos,
+            bgm_files=drv.bgm_files,
+        )
+
+    if src and _is_direct_media_url(src):
+        out_mp4 = input_dir / "source_direct.mp4"
+        subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(out_mp4), src], check=True)
+        classified = _classify_files(input_dir)
+        return UnifiedAssets(
+            raw_dir=classified.raw_dir,
+            video_title=Path(urllib.parse.urlparse(src).path).stem or "Direct Video",
+            videos=classified.videos or [out_mp4],
+            brief_docs=classified.brief_docs,
+            logos=classified.logos,
+            bgm_files=classified.bgm_files,
+        )
+
+    if src:
+        out_mp4, meta_title = _download_via_yt_dlp(src, input_dir, cookies_path=cookies_path)
+        classified = _classify_files(input_dir)
+        return UnifiedAssets(
+            raw_dir=classified.raw_dir,
+            video_title=meta_title,
+            videos=classified.videos or [out_mp4],
+            brief_docs=classified.brief_docs,
+            logos=classified.logos,
+            bgm_files=classified.bgm_files,
+        )
+
+    raise ValueError("source_url atau staging_asset wajib diisi.")

@@ -1,0 +1,141 @@
+name: ClipCloud Omalauncher Dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "Link video (YouTube, TikTok, Reels, Drive, Docs, MP4)"
+        required: false
+        default: ""
+      staging_asset:
+        description: "Asset dari staging-inputs (otomatis terisi saat upload dari HP)"
+        required: false
+        default: ""
+      brief_text:
+        description: "Brief / ketentuan opsional atau auto-terbaca dari folder HP"
+        required: false
+        default: ""
+      pipeline_mode:
+        description: "clip (multi-clip) | campaign"
+        type: choice
+        default: "clip"
+        options:
+          - clip
+          - campaign
+      mode:
+        description: "Gaya AI clip (viral | edukasi | lucu | podcast | sinematik)"
+        type: choice
+        default: "viral"
+        options:
+          - viral
+          - edukasi
+          - lucu
+          - podcast
+          - sinematik
+      render_engine:
+        description: "Engine Render (auto | ffmpeg | hyperframes)"
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - ffmpeg
+          - hyperframes
+      motion_level:
+        description: "Intensitas Motion Card & Zoom (off | clean | dynamic)"
+        type: choice
+        default: "clean"
+        options:
+          - off
+          - clean
+          - dynamic
+      framing:
+        description: "Mode framing 9:16"
+        type: choice
+        default: "auto_asd"
+        options:
+          - auto_asd
+          - auto_face
+          - split_screen
+          - blur_fit
+          - center_crop
+          - original
+      subtitle_style:
+        description: "Gaya subtitle"
+        type: choice
+        default: "editorial"
+        options:
+          - editorial
+          - karaoke
+          - clean
+          - classic
+          - none
+      max_clips:
+        description: "Maksimal jumlah klip paralel"
+        type: choice
+        default: "3"
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "5"
+          - "8"
+      duration_preset:
+        description: "Rentang durasi klip"
+        type: choice
+        default: "standard"
+        options:
+          - short
+          - standard
+          - long
+      auto_hook:
+        description: "Tampilkan Frosted Hook Pill 0-3s"
+        type: boolean
+        default: true
+      broll_enabled:
+        description: "Aktifkan B-Roll & micro-SFX"
+        type: boolean
+        default: true
+      dead_air_cut:
+        description: "Potong jeda hening otomatis"
+        type: boolean
+        default: true
+      export_editable:
+        description: "Sertakan editable_project.zip (Open Studio)"
+        type: boolean
+        default: false
+      language:
+        description: "Bahasa audio"
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - id
+          - en
+      mirror_telegram:
+        description: "Kirim salinan hasil ke Telegram"
+        type: boolean
+        default: false
+
+jobs:
+  run-studio:
+    uses: ./.github/workflows/unified-core.yml
+    with:
+      pipeline_mode: ${{ inputs.pipeline_mode }}
+      source_url: ${{ inputs.source_url }}
+      staging_asset: ${{ inputs.staging_asset }}
+      brief_text: ${{ inputs.brief_text }}
+      clip_style_mode: ${{ inputs.mode }}
+      render_engine: ${{ inputs.render_engine }}
+      motion_level: ${{ inputs.motion_level }}
+      framing: ${{ inputs.framing }}
+      subtitle_style: ${{ inputs.subtitle_style }}
+      max_clips: ${{ inputs.max_clips }}
+      duration_preset: ${{ inputs.duration_preset }}
+      auto_hook: ${{ inputs.auto_hook }}
+      broll_enabled: ${{ inputs.broll_enabled }}
+      dead_air_cut: ${{ inputs.dead_air_cut }}
+      export_editable: ${{ inputs.export_editable }}
+      language: ${{ inputs.language }}
+      mirror_telegram: ${{ inputs.mirror_telegram }}
+      publish_release: true
+    secrets: inherit

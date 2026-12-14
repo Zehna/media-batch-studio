@@ -1,8 +1,14 @@
 """Creative Direction Style System: 5 Archetypes, 4 60-30-10 Palettes, 5 Font Pairings & 2026 Safe Zones."""
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+logger = logging.getLogger(__name__)
+PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 
 EditingArchetype = Literal[
     "clean_editorial_minimal",
@@ -62,9 +68,9 @@ class FontPairing:
 
 @dataclass(frozen=True)
 class ArchetypeProfile:
-    name: EditingArchetype
-    default_palette: PaletteName
-    default_font_pairing: FontPairingName
+    name: str
+    default_palette: str
+    default_font_pairing: str
     zoom_scale: float
     cut_rhythm_sec: float
     grain_strength: int
@@ -75,6 +81,7 @@ class ArchetypeProfile:
     use_spec_badge: bool
     use_lower_third: bool
     sfx_gain_db: float
+    hyperframes_caption_component: str = "caption-editorial-emphasis"
 
 
 PALETTES: dict[PaletteName, ColorPalette] = {
@@ -226,6 +233,92 @@ ARCHETYPES: dict[EditingArchetype, ArchetypeProfile] = {
         sfx_gain_db=-17.0,
     ),
 }
+
+
+def _load_open_presets() -> None:
+    """Allow open community/custom JSON presets under presets/ to extend built-ins."""
+    pal_file = PRESETS_DIR / "palettes.json"
+    if pal_file.is_file():
+        try:
+            raw = json.loads(pal_file.read_text(encoding="utf-8"))
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    PALETTES[k] = ColorPalette(
+                        name=str(v.get("name", k)),
+                        dominant_60=str(v.get("dominant_60", "#0F172A")),
+                        secondary_30=str(v.get("secondary_30", "#F8FAFC")),
+                        accent_10=str(v.get("accent_10", "#38BDF8")),
+                        lut_file=str(v.get("lut_file", "slay-05-portrait.cube")),
+                        lut_opacity=float(v.get("lut_opacity", 0.30)),
+                        colorbalance=str(v.get("colorbalance", "")),
+                    )
+        except Exception as exc:
+            logger.warning("Failed loading presets/palettes.json (%s)", type(exc).__name__)
+
+    font_file = PRESETS_DIR / "font_pairings.json"
+    if font_file.is_file():
+        try:
+            raw = json.loads(font_file.read_text(encoding="utf-8"))
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    FONT_PAIRINGS[k] = FontPairing(
+                        name=str(v.get("name", k)),
+                        hook_ttf=str(v.get("hook_ttf", "Montserrat-ExtraBold.ttf")),
+                        body_ttf=str(v.get("body_ttf", "Poppins-Bold.ttf")),
+                        ass_font_name=str(v.get("ass_font_name", "Plus Jakarta Sans SemiBold")),
+                    )
+        except Exception as exc:
+            logger.warning("Failed loading presets/font_pairings.json (%s)", type(exc).__name__)
+
+    arch_dir = PRESETS_DIR / "archetypes"
+    if arch_dir.is_dir():
+        for jf in sorted(arch_dir.glob("*.json")):
+            try:
+                v = json.loads(jf.read_text(encoding="utf-8"))
+                if not isinstance(v, dict):
+                    continue
+                name = str(v.get("name") or jf.stem)
+                ARCHETYPES[name] = ArchetypeProfile(
+                    name=name,
+                    default_palette=str(v.get("default_palette", "skincare_navy")),
+                    default_font_pairing=str(v.get("default_font_pairing", "editorial_luxury")),
+                    zoom_scale=float(v.get("zoom_scale", 1.06)),
+                    cut_rhythm_sec=float(v.get("cut_rhythm_sec", 3.0)),
+                    grain_strength=int(v.get("grain_strength", 2)),
+                    vignette_rad=str(v.get("vignette_rad", "PI/11")),
+                    subtitle_font_size=int(v.get("subtitle_font_size", 48)),
+                    subtitle_case="title" if v.get("subtitle_case") == "title" else "sentence",
+                    broll_mode="fullscreen" if v.get("broll_mode") == "fullscreen" else "pip",
+                    use_spec_badge=bool(v.get("use_spec_badge", False)),
+                    use_lower_third=bool(v.get("use_lower_third", False)),
+                    sfx_gain_db=float(v.get("sfx_gain_db", -17.0)),
+                    hyperframes_caption_component=str(
+                        v.get("hyperframes_caption_component", "caption-editorial-emphasis")
+                    ),
+                )
+            except Exception as exc:
+                logger.warning("Failed loading archetype %s (%s)", jf.name, type(exc).__name__)
+
+
+_load_open_presets()
+
+
+def get_archetype(name: str | None) -> ArchetypeProfile:
+    if name and name in ARCHETYPES:
+        return ARCHETYPES[name]
+    return ARCHETYPES["clean_editorial_minimal"]
+
+
+def get_palette(name: str | None) -> ColorPalette:
+    if name and name in PALETTES:
+        return PALETTES[name]
+    return PALETTES["skincare_navy"]
+
+
+def get_font_pairing(name: str | None) -> FontPairing:
+    if name and name in FONT_PAIRINGS:
+        return FONT_PAIRINGS[name]
+    return FONT_PAIRINGS["editorial_luxury"]
 
 
 def select_archetype_from_context(corpus: str) -> tuple[EditingArchetype, PaletteName, FontPairingName]:

@@ -1,0 +1,342 @@
+name: ClipCloud Studio Unified Core (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      pipeline_mode:
+        type: string
+        default: "multi_clip"
+      source_url:
+        type: string
+        default: ""
+      staging_asset:
+        type: string
+        default: ""
+      brief_text:
+        type: string
+        default: ""
+      clip_style_mode:
+        type: string
+        default: "viral"
+      render_engine:
+        type: string
+        default: "auto"
+      motion_level:
+        type: string
+        default: "clean"
+      framing:
+        type: string
+        default: "auto_asd"
+      subtitle_style:
+        type: string
+        default: "editorial"
+      max_clips:
+        type: string
+        default: "3"
+      duration_preset:
+        type: string
+        default: "standard"
+      auto_hook:
+        type: boolean
+        default: true
+      broll_enabled:
+        type: boolean
+        default: true
+      dead_air_cut:
+        type: boolean
+        default: true
+      export_editable:
+        type: boolean
+        default: false
+      language:
+        type: string
+        default: "auto"
+      mirror_telegram:
+        type: boolean
+        default: true
+      publish_release:
+        type: boolean
+        default: true
+      chat_id:
+        type: string
+        default: ""
+    secrets:
+      GROQ_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+      OPENROUTER_API_KEY:
+        required: false
+      PIXABAY_API_KEY:
+        required: false
+      PEXELS_API_KEY:
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      ALLOWED_TELEGRAM_CHAT_ID:
+        required: false
+      YT_COOKIES:
+        required: false
+      PUBLISH_WEBHOOK_URL:
+        required: false
+      PUBLISH_WEBHOOK_SECRET:
+        required: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  HYPERFRAMES_NO_UPDATE_CHECK: "1"
+  PRODUCER_LOW_MEMORY_MODE: "1"
+  WHISPER_CPU_THREADS: "4"
+
+jobs:
+  prepare:
+    name: Stage 1 - Prepare & Multi-AI Direction
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      matrix: ${{ steps.prep.outputs.matrix }}
+      clip_count: ${{ steps.prep.outputs.clip_count }}
+      video_title: ${{ steps.prep.outputs.video_title }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache Static FFmpeg & Whisper
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/studio_bin
+            ~/.cache/huggingface
+          key: studio-prep-v1-${{ hashFiles('requirements.txt') }}
+
+      - name: Ensure Fast Static FFmpeg
+        run: |
+          mkdir -p /tmp/studio_bin
+          if [ ! -x /tmp/studio_bin/ffmpeg ] || [ ! -x /tmp/studio_bin/ffprobe ]; then
+            curl -fsSL -o /tmp/ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp --wildcards "*/bin/ffmpeg" "*/bin/ffprobe" --strip-components=2
+            mv /tmp/ffmpeg /tmp/ffprobe /tmp/studio_bin/
+            chmod +x /tmp/studio_bin/ffmpeg /tmp/studio_bin/ffprobe
+            rm -f /tmp/ffmpeg.tar.xz
+          fi
+          echo "/tmp/studio_bin" >> "$GITHUB_PATH"
+
+      - name: Install Python Dependencies
+        run: |
+          pip install --quiet -r requirements.txt
+          pip install --quiet --no-deps scenedetect
+
+      - name: Prepare YouTube Cookies
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > /tmp/yt_cookies.txt
+          fi
+
+      - name: Ingest, Transcribe (Groq/Whisper) & Plan Clips
+        id: prep
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COOKIES_FLAG=""
+          if [ -s /tmp/yt_cookies.txt ]; then COOKIES_FLAG="--cookies /tmp/yt_cookies.txt"; fi
+          python -m src.cli prepare \
+            --source-url "${{ inputs.source_url }}" \
+            --staging-asset "${{ inputs.staging_asset }}" \
+            --brief "${{ inputs.brief_text }}" \
+            --chat-id "${{ inputs.chat_id }}" \
+            --repo "${{ github.repository }}" \
+            $COOKIES_FLAG \
+            --pipeline-mode "${{ inputs.pipeline_mode }}" \
+            --clip-style-mode "${{ inputs.clip_style_mode }}" \
+            --render-engine "${{ inputs.render_engine }}" \
+            --motion-level "${{ inputs.motion_level }}" \
+            --framing "${{ inputs.framing }}" \
+            --subtitle-style "${{ inputs.subtitle_style }}" \
+            --max-clips "${{ inputs.max_clips }}" \
+            --duration-preset "${{ inputs.duration_preset }}" \
+            --auto-hook "${{ inputs.auto_hook }}" \
+            --broll-enabled "${{ inputs.broll_enabled }}" \
+            --dead-air-cut "${{ inputs.dead_air_cut }}" \
+            --export-editable "${{ inputs.export_editable }}" \
+            --language "${{ inputs.language }}" \
+            --mirror-telegram "${{ inputs.mirror_telegram }}" \
+            --work-dir /tmp/job
+
+      - name: Cleanup Staging Input Release Asset
+        if: always() && inputs.staging_asset != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete-asset staging-inputs "${{ inputs.staging_asset }}" -R "${{ github.repository }}" -y || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-plan-${{ github.run_id }}
+          path: |
+            /tmp/job/plan.json
+            /tmp/job/input
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-meta-${{ github.run_id }}
+          path: /tmp/job/plan.json
+          retention-days: 1
+
+  render:
+    name: Stage 2 - Render Clip #${{ matrix.clip_index }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        clip_index: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        if: inputs.render_engine != 'ffmpeg'
+        with:
+          node-version: "22"
+
+      - name: Cache Static FFmpeg & HyperFrames
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/studio_bin
+            ~/.npm
+            ~/.cache/hyperframes
+          key: studio-render-v1-${{ inputs.render_engine }}
+
+      - name: Ensure Static FFmpeg & Python Deps
+        run: |
+          mkdir -p /tmp/studio_bin
+          if [ ! -x /tmp/studio_bin/ffmpeg ] || [ ! -x /tmp/studio_bin/ffprobe ]; then
+            curl -fsSL -o /tmp/ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp --wildcards "*/bin/ffmpeg" "*/bin/ffprobe" --strip-components=2
+            mv /tmp/ffmpeg /tmp/ffprobe /tmp/studio_bin/
+            chmod +x /tmp/studio_bin/ffmpeg /tmp/studio_bin/ffprobe
+            rm -f /tmp/ffmpeg.tar.xz
+          fi
+          echo "/tmp/studio_bin" >> "$GITHUB_PATH"
+          pip install --quiet -r requirements.txt
+          pip install --quiet --no-deps scenedetect
+
+      - name: Ensure Chromium for HyperFrames Engine
+        if: inputs.render_engine == 'hyperframes' || (inputs.render_engine == 'auto' && (inputs.pipeline_mode == 'campaign' || inputs.export_editable == true))
+        run: |
+          npx --yes hyperframes browser ensure || true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-plan-${{ github.run_id }}
+          path: /tmp/job
+
+      - name: Dual-Engine Render Clip + Pre-Flight QA
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+        run: |
+          python -m src.cli render \
+            --clip-index "${{ matrix.clip_index }}" \
+            --work-dir /tmp/job \
+            --out-dir /tmp/job/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-out-${{ github.run_id }}-${{ matrix.clip_index }}
+          path: /tmp/job/out
+          retention-days: 2
+
+  publish:
+    name: Stage 3 - Package & Publish
+    needs: [prepare, render]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install --quiet pydantic requests google-genai pypdf python-docx
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-meta-${{ github.run_id }}
+          path: /tmp/job
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: studio-out-${{ github.run_id }}-*
+          merge-multiple: true
+          path: /tmp/job/out
+
+      - name: Package & Trigger Open Publishers
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_TELEGRAM_CHAT_ID: ${{ secrets.ALLOWED_TELEGRAM_CHAT_ID }}
+          PUBLISH_WEBHOOK_URL: ${{ secrets.PUBLISH_WEBHOOK_URL }}
+          PUBLISH_WEBHOOK_SECRET: ${{ secrets.PUBLISH_WEBHOOK_SECRET }}
+        run: |
+          python -m src.cli package \
+            --work-dir /tmp/job \
+            --out-dir /tmp/job/out \
+            --publish ${{ inputs.mirror_telegram }}
+          cat /tmp/job/out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish Release Clip Assets
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          TAG="clip-${{ github.run_id }}"
+          FILES=(/tmp/job/out/*.mp4 /tmp/job/out/*.zip /tmp/job/out/captions.txt /tmp/job/out/clips_summary.json)
+          if [ ${#FILES[@]} -gt 0 ]; then
+            gh release create "$TAG" "${FILES[@]}" \
+              -R "${{ github.repository }}" \
+              --title "ClipCloud #${{ github.run_number }}: ${{ needs.prepare.outputs.video_title }}" \
+              --notes-file /tmp/job/out/summary.md
+          fi
+
+      - name: Cleanup Temporary Plan Artifacts
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name | startswith("studio-plan-") or startswith("studio-meta-")) | .id' | \
+          while read -r AID; do
+            [ -n "$AID" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${AID}" || true
+          done

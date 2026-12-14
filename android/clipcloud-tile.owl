@@ -1,0 +1,97 @@
+widget "clipcloud-auto" {
+  page: 1
+  order: 10
+  size: 6x1
+  minSize: 3x1
+  meta {
+    description: "Auto-watcher & live loading bar ClipCloud GitHub Actions"
+    version: "2.0"
+    owl: 16
+  }
+  requires { pacman: ["github-cli", "python"] }
+
+  source wk = file("~/.cache/clipcloud/worker.json") json
+  source pf = file("~/.cache/clipcloud/prefs.json") json
+  source hb = cmd("/usr/local/bin/clipcloud-ctl pulse") every 25s json timeout 15s
+
+  let autoOn = pf.autoInbox ?? true
+  let busy = wk.busy ?? false
+  let pct = wk.progress ?? 0
+  let ok = wk.ok ?? true
+  let msg = wk.message ?? "Share video/link ke Omalauncher"
+
+  onTap: {
+    haptic()
+    open("owl:clipcloud.owl")
+  }
+
+  Column {
+    fill: true
+    justify: spaceBetween
+    padding: [6, 3]
+    gap: 2
+
+    Row {
+      fill: width
+      align: center
+      gap: 8
+
+      Box {
+        width: 9
+        height: 9
+        radius: 5
+        background: !autoOn ? muted : (busy ? yellow : (ok ? green : red))
+      }
+
+      Column {
+        weight: 1
+        gap: 0
+        Row {
+          align: center
+          gap: 6
+          Text { text: "☁️ ClipCloud v3"; fontSize: 11; bold: true; color: foreground }
+          Text {
+            text: busy ? "· ${pct}%" : (autoOn ? "· Share → Auto" : "· Paused")
+            fontSize: 10
+            color: busy ? yellow : (autoOn ? green : muted)
+          }
+        }
+        Text {
+          text: msg
+          fontSize: 9
+          color: busy ? foreground : (ok ? muted : red)
+          maxLines: 1
+        }
+      }
+
+      Column {
+        padding: [8, 4]
+        radius: 6 * corners
+        background: autoOn ? alpha(green, 0.18) : surface
+        border: 1
+        borderColor: autoOn ? alpha(green, 0.45) : alpha(foreground, 0.2)
+        onTap: {
+          haptic()
+          run("/usr/local/bin/clipcloud-ctl toggle-auto-inbox")
+        }
+        Text {
+          text: autoOn ? "AUTO" : "OFF"
+          fontSize: 10
+          bold: true
+          color: autoOn ? green : muted
+        }
+      }
+    }
+
+    if busy {
+      Progress {
+        value: pct
+        max: 100
+        height: 4
+        color: accent
+        track: alpha(foreground, 0.14)
+        animate value: spring()
+      }
+    }
+  }
+}

@@ -284,6 +284,39 @@ def _crop_and_resize(
     return cv2.resize(roi, (out_w, out_h), interpolation=interp)
 
 
+def _blur_fit_frame(frame: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Render 16:9/arbitrary footage centered over a dark blurred 9:16 fill."""
+    src_h, src_w = frame.shape[:2]
+    # Fast Gaussian blur via downsampled canvas -> upscaled background
+    small_bg = cv2.resize(frame, (max(32, out_w // 8), max(32, out_h // 8)), interpolation=cv2.INTER_AREA)
+    small_bg = cv2.GaussianBlur(small_bg, (15, 15), 0)
+    bg = cv2.resize(small_bg, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    bg = (bg.astype(np.float32) * 0.55).astype(np.uint8)
+
+    scale = min(out_w / max(1, src_w), out_h / max(1, src_h))
+    fg_w = max(2, int(round(src_w * scale)) & ~1)
+    fg_h = max(2, int(round(src_h * scale)) & ~1)
+    fg = cv2.resize(frame, (fg_w, fg_h), interpolation=cv2.INTER_AREA if fg_w < src_w else cv2.INTER_CUBIC)
+    x0 = (out_w - fg_w) // 2
+    y0 = (out_h - fg_h) // 2
+    bg[y0 : y0 + fg_h, x0 : x0 + fg_w] = fg
+    return bg
+
+
+def _fit_letterbox_frame(frame: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Fit source aspect ratio cleanly onto 1080x1920 obsidian canvas without cropping."""
+    src_h, src_w = frame.shape[:2]
+    canvas = np.full((out_h, out_w, 3), (11, 13, 18), dtype=np.uint8)
+    scale = min(out_w / max(1, src_w), out_h / max(1, src_h))
+    fg_w = max(2, int(round(src_w * scale)) & ~1)
+    fg_h = max(2, int(round(src_h * scale)) & ~1)
+    fg = cv2.resize(frame, (fg_w, fg_h), interpolation=cv2.INTER_AREA if fg_w < src_w else cv2.INTER_CUBIC)
+    x0 = (out_w - fg_w) // 2
+    y0 = (out_h - fg_h) // 2
+    canvas[y0 : y0 + fg_h, x0 : x0 + fg_w] = fg
+    return canvas
+
+
 def smart_reframe_video(
     input_video: Path,
     output_video: Path,
@@ -292,11 +325,13 @@ def smart_reframe_video(
     scene_threshold: float = 27.0,
 ) -> SmartCropResult:
     """
-    Reframe 16:9 / arbitrary input video into 1080x1920 9:16 with:
+    Unified 9:16 Smart Reframer combining:
     - PySceneDetect instant snap-cuts
-    - Active Speaker Detection (1-second switch hysteresis)
+    - 6% horizontal deadzone + 24% cut-aware snap smoothing (eliminates micro-jitter)
+    - Active Speaker Detection (1.0s switch hysteresis + lip-motion + RMS audio)
     - Automatic 2-speaker top/bottom split-screen (1080x960 per panel)
-    - Proportional headroom (cy=0.42) & punch-in zoom cues
+    - Optional blur_fit, center_crop, or original framing modes
+    - Proportional headroom (eyeline_cy=0.35) & punch-in zoom cues
     """
     info = probe_media(input_video)
     fps = info.fps or 30.0
@@ -308,9 +343,14 @@ def smart_reframe_video(
     src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or info.width or 1920)
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or info.height or 1080)
 
-    cuts = detect_scene_cuts(input_video, threshold=scene_threshold)
+    is_static_layout = framing_mode in {"center_crop", "blur_fit", "original"}
+    cuts = [] if is_static_layout else detect_scene_cuts(input_video, threshold=scene_threshold)
     cut_bounds = sorted({0, *[c for c in cuts if 0 < c < total_frames], total_frames})
-    audio_rms = _extract_audio_rms_per_frame(input_video, fps, max(1, total_frames))
+    audio_rms = (
+        np.ones(max(1, total_frames), dtype=np.float32)
+        if is_static_layout
+        else _extract_audio_rms_per_frame(input_video, fps, max(1, total_frames))
+    )
 
     # Pass 1: Sample faces per shot to build snap-cut & speaker tracking plan
     stride = max(1, int(round(fps / 8.0)))  # ~8 Hz face sampling for fast CPU run
@@ -320,15 +360,15 @@ def smart_reframe_video(
     for s_idx in range(len(cut_bounds) - 1):
         f_start, f_end = cut_bounds[s_idx], cut_bounds[s_idx + 1]
         samples: list[tuple[int, list[FaceBox]]] = []
-        for f_idx in range(f_start, f_end, stride):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-            ok, frm = cap.read()
-            if not ok:
-                break
-            faces = tracker.detect(frm)
-            samples.append((f_idx, faces))
+        if not is_static_layout:
+            for f_idx in range(f_start, f_end, stride):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frm = cap.read()
+                if not ok:
+                    break
+                faces = tracker.detect(frm)
+                samples.append((f_idx, faces))
 
-        # Check if shot qualifies for 2-speaker split screen
         dual_samples = [
             faces
             for _, faces in samples
@@ -354,17 +394,20 @@ def smart_reframe_video(
             }
         )
 
-    # Build per-frame target coordinates
     frame_targets: list[tuple[bool, tuple[float, float], tuple[float, float] | None]] = [
         (False, (src_w * 0.5, src_h * HEADROOM_CY), None) for _ in range(max(1, total_frames))
     ]
 
     any_split = False
+    approx_crop_w = min(src_w, src_h * (OUT_W / OUT_H))
+    deadzone_px = 0.06 * approx_crop_w
+    cut_jump_px = 0.24 * src_w
+
     for plan in shot_plans:
         f_start, f_end = plan["start"], plan["end"]
         samples = plan["samples"]
 
-        if framing_mode == "center_crop" or not samples:
+        if framing_mode in {"center_crop", "blur_fit", "original"} or not samples:
             for f in range(f_start, f_end):
                 frame_targets[f] = (False, (src_w * 0.5, src_h * HEADROOM_CY), None)
             continue
@@ -384,7 +427,7 @@ def smart_reframe_video(
                 frame_targets[f] = (True, p_top, p_bot)
             continue
 
-        # Single-speaker active tracking with 1.0s switch hysteresis
+        # Single-speaker active tracking with 6% deadzone + >24% cut-jump hysteresis
         active_cx = src_w * 0.5
         active_cy = src_h * HEADROOM_CY
         for _, faces in samples:
@@ -404,20 +447,25 @@ def smart_reframe_video(
                 if not faces:
                     continue
                 voice_on = audio_rms[min(f, len(audio_rms) - 1)] > 0.08
-                # Pick highest mouth activity when audio is active, else nearest to active
                 if voice_on:
                     best = max(faces, key=lambda b: b.mouth_energy + 0.05 * b.w)
                 else:
                     best = min(faces, key=lambda b: abs(b.cx - active_cx))
 
-                if abs(best.cx - active_cx) < 0.14 * src_w:
-                    # Same speaker slight head sway -> gentle EMA follow
-                    active_cx = 0.75 * active_cx + 0.25 * best.cx
+                delta_x = abs(best.cx - active_cx)
+                if delta_x <= deadzone_px:
+                    # Inside 6% deadzone -> rock-steady framing (no micro-jitter)
+                    active_cy = 0.85 * active_cy + 0.15 * best.cy
+                    candidate_hold = 0.0
+                    candidate_cx = None
+                elif delta_x < cut_jump_px:
+                    # Moderate speaker sway -> damped pan
+                    active_cx = 0.65 * active_cx + 0.35 * best.cx
                     active_cy = 0.75 * active_cy + 0.25 * best.cy
                     candidate_hold = 0.0
                     candidate_cx = None
                 else:
-                    # Potential new speaker -> require >= 1.0s sustained speech lead
+                    # Large >24% jump -> require >= 1.0s sustained speech lead before snap switching
                     dt = stride / fps
                     if candidate_cx is not None and abs(best.cx - candidate_cx) < 0.16 * src_w:
                         candidate_hold += dt
@@ -484,7 +532,11 @@ def smart_reframe_video(
             zoom = _zoom_at_time(t, cues)
             is_split, p1, p2 = frame_targets[min(frame_idx, len(frame_targets) - 1)]
 
-            if is_split and p2 is not None:
+            if framing_mode == "blur_fit":
+                out_frame = _blur_fit_frame(frame, OUT_W, OUT_H)
+            elif framing_mode == "original":
+                out_frame = _fit_letterbox_frame(frame, OUT_W, OUT_H)
+            elif is_split and p2 is not None:
                 top_panel = _crop_and_resize(frame, p1[0], p1[1], OUT_W, 958, zoom=1.0)
                 bot_panel = _crop_and_resize(frame, p2[0], p2[1], OUT_W, 958, zoom=1.0)
                 divider = np.full((4, OUT_W, 3), 18, dtype=np.uint8)

@@ -1,0 +1,228 @@
+"""STT Cascade Router: Groq Whisper Large-v3-Turbo (<=20MB chunked) -> Faster-Whisper CPU fallback."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import requests
+
+from src.models import WordToken
+
+logger = logging.getLogger(__name__)
+
+GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+MAX_CHUNK_BYTES = 20 * 1024 * 1024  # Safe under Groq 25 MB upload cap
+CHUNK_SECONDS = 1200  # 20 minutes per MP3 chunk
+
+
+def _probe_duration(path: Path) -> float:
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float((res.stdout or "0").strip() or 0.0)
+
+
+def _extract_groq_mp3_chunks(video_path: Path, tmp_dir: Path) -> list[tuple[Path, float]]:
+    """Extract lightweight 16kHz 32kbps mono MP3 and segment into <=20MB chunks for Groq."""
+    full_mp3 = tmp_dir / "full.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "32k",
+            str(full_mp3),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=300,
+    )
+
+    if full_mp3.stat().st_size <= MAX_CHUNK_BYTES:
+        return [(full_mp3, 0.0)]
+
+    tpl = str(tmp_dir / "chunk_%03d.mp3")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(full_mp3),
+            "-f",
+            "segment",
+            "-segment_time",
+            str(CHUNK_SECONDS),
+            "-c",
+            "copy",
+            tpl,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=180,
+    )
+    chunks = sorted(tmp_dir.glob("chunk_*.mp3"))
+    out: list[tuple[Path, float]] = []
+    offset = 0.0
+    for cpath in chunks:
+        out.append((cpath, offset))
+        try:
+            offset += _probe_duration(cpath)
+        except Exception:
+            offset += CHUNK_SECONDS
+    return out
+
+
+def _call_groq_audio_file(audio_path: Path, api_key: str, language: str = "auto") -> dict:
+    data: dict[str, object] = {
+        "model": GROQ_WHISPER_MODEL,
+        "response_format": "verbose_json",
+        "timestamp_granularities[]": ["word", "segment"],
+        "temperature": "0",
+    }
+    if language and language != "auto":
+        data["language"] = language
+
+    headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "ClipCloud-Unified/3.0"}
+    last_err = ""
+    for attempt in range(4):
+        with audio_path.open("rb") as fh:
+            resp = requests.post(
+                GROQ_TRANSCRIPTION_URL,
+                headers=headers,
+                data=data,
+                files={"file": (audio_path.name, fh, "audio/mpeg")},
+                timeout=180,
+            )
+        if resp.ok:
+            return resp.json()
+        last_err = f"HTTP {resp.status_code}"
+        if resp.status_code == 429 or resp.status_code >= 500:
+            retry_after = resp.headers.get("Retry-After")
+            if resp.status_code == 429 and retry_after:
+                try:
+                    if float(retry_after) > 30.0:
+                        # Long rate limit cooldown -> fall back immediately to faster-whisper
+                        break
+                except ValueError:
+                    pass
+            wait = min(10.0, (2**attempt) * 1.5)
+            time.sleep(wait)
+            continue
+        break
+    raise RuntimeError(f"Groq Whisper failed ({last_err})")
+
+
+def transcribe_with_groq(
+    video_path: Path,
+    api_key: str,
+    language: str = "auto",
+    workdir: Path | None = None,
+) -> list[WordToken]:
+    """Run Groq whisper-large-v3-turbo cleanly across MP3 chunks with drift-free offsets."""
+    tokens: list[WordToken] = []
+    with tempfile.TemporaryDirectory(dir=str(workdir) if workdir else None) as tmp_str:
+        chunks = _extract_groq_mp3_chunks(video_path, Path(tmp_str))
+        for cpath, offset in chunks:
+            payload = _call_groq_audio_file(cpath, api_key=api_key, language=language)
+            words = payload.get("words") or []
+            if words:
+                for w in words:
+                    txt = (w.get("word") or "").strip()
+                    if not txt:
+                        continue
+                    s = max(0.0, float(w.get("start", 0.0))) + offset
+                    e = max(s + 0.05, float(w.get("end", 0.0)) + offset)
+                    tokens.append(WordToken(word=txt, start=round(s, 3), end=round(e, 3)))
+            else:
+                for seg in payload.get("segments") or []:
+                    txt = (seg.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    s0 = max(0.0, float(seg.get("start", 0.0))) + offset
+                    e0 = max(s0 + 0.2, float(seg.get("end", 0.0)) + offset)
+                    toks = txt.split()
+                    step = (e0 - s0) / max(1, len(toks))
+                    for i, tok in enumerate(toks):
+                        tokens.append(
+                            WordToken(
+                                word=tok,
+                                start=round(s0 + i * step, 3),
+                                end=round(s0 + (i + 1) * step, 3),
+                            )
+                        )
+    logger.info("Groq STT transcribed %d word tokens", len(tokens))
+    return tokens
+
+
+def transcribe_audio_smart(
+    media_path: Path,
+    language: str | None = None,
+    total_duration: float | None = None,
+    workdir: Path | None = None,
+    prefer_local_precision: bool = False,
+) -> list[WordToken]:
+    """
+    Zero-downtime STT cascade:
+    - Primary: Groq whisper-large-v3-turbo (ultra-fast across multi-hour audio) unless local precision requested on tiny clip
+    - Automatic Fallback: faster-whisper CPU (single-pass small <=4m, or multi-window tiny scout >4m)
+    """
+    from src.director import transcribe_words
+
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    dur = float(total_duration or 0.0)
+    lang_arg = (language or "auto").strip().lower()
+
+    use_groq = bool(groq_key) and not (prefer_local_precision and 0 < dur <= 90.0)
+    if use_groq:
+        try:
+            tokens = transcribe_with_groq(
+                media_path,
+                api_key=groq_key,
+                language=lang_arg,
+                workdir=workdir,
+            )
+            if tokens:
+                return tokens
+        except Exception as exc:
+            logger.warning("Groq STT unavailable (%s), falling back to local faster-whisper", type(exc).__name__)
+
+    fw_lang = None if lang_arg in {"", "auto"} else lang_arg
+    return transcribe_words(
+        media_path,
+        language=fw_lang,
+        total_duration=total_duration,
+        workdir=workdir,
+    )

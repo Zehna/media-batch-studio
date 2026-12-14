@@ -468,3 +468,269 @@ def test_end_to_end_render_pipeline_smoke(tmp_path: Path) -> None:
     bar_slice = arr[2, 0:1080]
     lit_px = int((np.max(bar_slice, axis=1) > 140).sum())
     assert 90 <= lit_px <= 480, f"Unexpected progress bar width at t=1.0s: {lit_px}px"
+
+
+def test_open_presets_and_plugin_ai_router(monkeypatch) -> None:
+    from plugins.ai.router import extract_json_payload
+    from plugins.assets.stock_router import search_openverse_image
+    from plugins.publishers.registry import dispatch_publish_webhook
+    from src.style_presets import ARCHETYPES, FONT_PAIRINGS, PALETTES, get_archetype, get_font_pairing, get_palette
+
+    assert len(PALETTES) >= 4
+    assert len(FONT_PAIRINGS) >= 5
+    assert len(ARCHETYPES) >= 5
+    arch = get_archetype("product_spec_commercial")
+    assert arch.use_spec_badge is True
+    assert bool(arch.hyperframes_caption_component)
+    assert get_palette("ugc_slate_yellow").accent_10 == "#FACC15"
+    assert get_font_pairing("swiss_documentary").ass_font_name == "Inter SemiBold"
+
+    messy = '<think>reasoning step</think>\n```json\n{"clips": [{"start_sec": 0.0}]}\n```'
+    assert extract_json_payload(messy) == '{"clips": [{"start_sec": 0.0}]}'
+
+    class _DummyResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(
+        "plugins.assets.stock_router.requests.get",
+        lambda *a, **kw: _DummyResp(200, {"results": [{"url": "https://cdn.example.com/studio.jpg"}]}),
+    )
+    assert search_openverse_image("skincare serum") == "https://cdn.example.com/studio.jpg"
+
+    monkeypatch.setenv("PUBLISH_WEBHOOK_URL", "https://hooks.example.com/clipcloud")
+    monkeypatch.setenv("PUBLISH_WEBHOOK_SECRET", "topsecret")
+    captured = {}
+
+    def _fake_post(url, json=None, headers=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        captured["headers"] = headers
+        return _DummyResp(202, {"ok": True})
+
+    monkeypatch.setattr("plugins.publishers.registry.requests.post", _fake_post)
+    res = dispatch_publish_webhook(None, "Promo #kahf", {"passed": True})
+    assert res == "Webhook HTTP 202"
+    assert captured["headers"]["X-Webhook-Secret"] == "topsecret"
+
+
+def test_unified_loader_and_stt_fallback(tmp_path: Path, monkeypatch) -> None:
+    from src.stt_router import transcribe_audio_smart
+    from src.unified_loader import _is_direct_media_url, _is_google_url, unified_load_assets
+
+    assert _is_google_url("https://docs.google.com/document/d/abc123/edit")
+    assert _is_direct_media_url("https://cdn.example.com/raw/product_demo.mp4?dl=1")
+    assert not _is_direct_media_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    src_dir = tmp_path / "local_pack"
+    src_dir.mkdir()
+    fake_vid = src_dir / "review_kahf.mp4"
+    fake_vid.write_bytes(b"ftypmp42")
+    (src_dir / "brief.txt").write_text("Wajib #Kahf @kahf", encoding="utf-8")
+
+    loaded = unified_load_assets(source_url=str(src_dir), workdir=tmp_path / "work")
+    assert len(loaded.videos) == 1
+    assert len(loaded.brief_docs) == 1
+
+    # Verify Groq unavailable / missing key automatically falls back to local transcribe_words
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    expected = [WordToken(word="Halo", start=0.1, end=0.5)]
+    monkeypatch.setattr("src.director.transcribe_words", lambda *a, **kw: expected)
+    out = transcribe_audio_smart(fake_vid, language="id", total_duration=30.0, workdir=tmp_path)
+    assert out == expected
+
+    # Verify HTTP error on Groq also cascades to local fallback
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_dummy")
+    monkeypatch.setattr(
+        "src.stt_router.transcribe_with_groq",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    out2 = transcribe_audio_smart(fake_vid, language="id", total_duration=300.0, workdir=tmp_path)
+    assert out2 == expected
+
+
+def test_multi_clip_director_reframer_modes_and_hyperframes_builder(tmp_path: Path) -> None:
+    from src.director import direct_multi_clips
+    from src.editor.hyperframes_builder import (
+        build_hyperframes_project,
+        package_editable_project_zip,
+        resolve_render_engine,
+        run_hyperframes_qa,
+    )
+    from src.models import JobSpec
+
+    words = [
+        WordToken(word="Rahasia", start=1.0 + i * 0.45, end=1.35 + i * 0.45)
+        for i in range(60)
+    ]
+    rules = CampaignRules(
+        min_duration_sec=5.0,
+        max_duration_sec=12.0,
+        required_hashtags=["#TipsSkincare"],
+        required_mentions=["@kahf"],
+        campaign_summary="Review jujur sunscreen ringan tanpa white cast.",
+    )
+    job = JobSpec(max_clips=2, framing="blur_fit", render_engine="auto", motion_level="clean")
+    clips = direct_multi_clips(words, total_duration=45.0, rules=rules, job=job)
+    assert len(clips) == 2
+    assert clips[0].clip_index == 0 and clips[1].clip_index == 1
+    assert clips[0].archetype != clips[1].archetype
+
+    # Hybrid Cerdas engine routing rules
+    assert resolve_render_engine("ffmpeg", "campaign", True) == "ffmpeg"
+    assert resolve_render_engine("hyperframes", "clip", False) == "hyperframes"
+    assert resolve_render_engine("auto", "clip", False) == "ffmpeg"
+
+    # Build real 16:9 clip and verify blur_fit + HyperFrames project + lint
+    vid = tmp_path / "src_16x9.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 24, (640, 360))
+    for i in range(72):
+        frame = np.full((360, 640, 3), (40, 90, 140), dtype=np.uint8)
+        cv2.circle(frame, (320, 180), 45, (230, 210, 180), -1)
+        writer.write(frame)
+    writer.release()
+
+    blur_mp4 = tmp_path / "blur_fit.mp4"
+    smart_reframe_video(vid, blur_mp4, framing_mode="blur_fit")
+    info = probe_media(blur_mp4)
+    assert info.width == 1080 and info.height == 1920
+
+    hf_dir = tmp_path / "hf_proj"
+    sub_words = [
+        WordToken(word="Rahasia", start=0.2, end=0.7),
+        WordToken(word="skincare", start=0.75, end=1.3),
+        WordToken(word="anti", start=1.35, end=1.8),
+        WordToken(word="ribet.", start=1.85, end=2.4),
+    ]
+    build_hyperframes_project(
+        reframed_video=blur_mp4,
+        cue_sheet=clips[0],
+        words=sub_words,
+        assets_dir=ASSETS_DIR,
+        project_dir=hf_dir,
+    )
+    assert (hf_dir / "index.html").is_file()
+    assert (hf_dir / "hyperframes.json").is_file()
+    assert (hf_dir / "compositions" / "captions.html").is_file()
+
+    out_zip = package_editable_project_zip(hf_dir, tmp_path / "editable_project.zip")
+    assert out_zip.is_file() and out_zip.stat().st_size > 1024
+
+    qa = run_hyperframes_qa(hf_dir, timeout_sec=60)
+    assert qa["lint_ok"], f"HyperFrames lint failed: {qa['lint_raw']}"
+
+
+def test_matrix_cli_prepare_render_package_smoke(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import json
+    import wave
+
+    from src import cli
+
+    src_dir = tmp_path / "campaign_src"
+    src_dir.mkdir()
+    silent_mp4 = src_dir / "silent.mp4"
+    wav_path = src_dir / "voice.wav"
+    input_mp4 = src_dir / "demo.mp4"
+
+    fps = 24
+    dur = 8.0
+    writer = cv2.VideoWriter(str(silent_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (1280, 720))
+    for _ in range(int(fps * dur)):
+        frame = np.full((720, 1280, 3), (32, 48, 72), dtype=np.uint8)
+        cv2.circle(frame, (640, 260), 90, (220, 190, 165), -1)
+        writer.write(frame)
+    writer.release()
+
+    sr = 48000
+    t = np.arange(int(dur * sr)) / sr
+    pcm = np.clip((0.28 * np.sin(2 * np.pi * 240.0 * t)) * 32767.0, -32767, 32767).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    run_ffmpeg(
+        [
+            "-i",
+            str(silent_mp4),
+            "-i",
+            str(wav_path),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(input_mp4),
+        ]
+    )
+    silent_mp4.unlink()
+    wav_path.unlink()
+
+    fake_words = [
+        WordToken(word="Coba", start=0.2, end=0.7),
+        WordToken(word="tips", start=0.8, end=1.4),
+        WordToken(word="cerah", start=1.5, end=2.2),
+        WordToken(word="alami", start=2.3, end=3.1),
+        WordToken(word="harian", start=3.2, end=4.0),
+        WordToken(word="ringan", start=4.1, end=5.0),
+        WordToken(word="banget", start=5.1, end=6.0),
+        WordToken(word="guys.", start=6.1, end=7.0),
+    ]
+    monkeypatch.setattr("src.cli.transcribe_audio_smart", lambda *a, **kw: fake_words)
+
+    work_dir = tmp_path / "cli_work"
+    out_dir = tmp_path / "cli_out"
+    prep_args = argparse.Namespace(
+        source_url=str(src_dir),
+        staging_asset="",
+        brief="Durasi 5-15 detik wajib #TipsHarian @brandresmi #hyperframes #studio",
+        chat_id="",
+        repo="Zehna/media-batch-studio",
+        cookies="",
+        pipeline_mode="multi_clip",
+        clip_style_mode="viral",
+        render_engine="ffmpeg",
+        motion_level="clean",
+        framing="blur_fit",
+        subtitle_style="editorial",
+        max_clips=1,
+        duration_preset="short",
+        auto_hook=True,
+        broll_enabled=False,
+        dead_air_cut=False,
+        export_editable=True,
+        language="id",
+        mirror_telegram=False,
+        work_dir=str(work_dir),
+    )
+    cli.cmd_prepare(prep_args)
+    assert (work_dir / "plan.json").is_file()
+
+    ren_args = argparse.Namespace(clip_index=0, work_dir=str(work_dir), out_dir=str(out_dir))
+    cli.cmd_render(ren_args)
+
+    pkg_args = argparse.Namespace(work_dir=str(work_dir), out_dir=str(out_dir), publish=False, dry_run=True)
+    cli.cmd_package(pkg_args)
+
+    mp4s = list(out_dir.glob("clip_*.mp4"))
+    assert len(mp4s) == 1
+    assert (out_dir / "editable_project.zip").is_file()
+    assert (out_dir / "summary.md").is_file()
+    assert (out_dir / "captions.txt").is_file()
+    summary = json.loads((out_dir / "clips_summary.json").read_text(encoding="utf-8"))
+    assert len(summary["files"]) == 1
+    assert len(summary["clips"]) == 1
+    report = json.loads((out_dir / "clip_01_report.json").read_text(encoding="utf-8"))
+    assert report["passed"] is True
+

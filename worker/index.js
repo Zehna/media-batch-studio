@@ -1,20 +1,21 @@
 /**
- * Cloudflare Worker: Secure Telegram Webhook -> GitHub repository_dispatch Bridge
+ * Cloudflare Worker: Unified Telegram + Open Webhook -> GitHub repository_dispatch Bridge (v3.0)
  * Free Tier compatible, zero-dependency, zero-echo logging of sensitive payloads.
  *
- * Required Worker Secrets (`wrangler secret put ...`):
- *   - ALLOWED_TELEGRAM_CHAT_ID   (single ID or comma-separated IDs)
+ * Required Worker Secrets:
+ *   - ALLOWED_TELEGRAM_CHAT_ID
  *   - TELEGRAM_BOT_TOKEN
  *   - GITHUB_OWNER
  *   - GITHUB_REPO
- *   - GITHUB_DISPATCH_TOKEN      (Fine-grained PAT with Actions/Contents read-write for repository_dispatch)
+ *   - GITHUB_DISPATCH_TOKEN      (Fine-grained PAT with Actions/Contents read-write)
  * Optional Worker Secrets:
- *   - TELEGRAM_WEBHOOK_SECRET    (checked against X-Telegram-Bot-Api-Secret-Token header)
- *   - DISPATCH_SHARED_SECRET     (HMAC-SHA256 shared with GitHub Actions to sign client_payload)
+ *   - TELEGRAM_WEBHOOK_SECRET    (checked against X-Telegram-Bot-Api-Secret-Token)
+ *   - DISPATCH_SHARED_SECRET     (HMAC-SHA256 signing & Open API key)
+ *   - OPEN_API_KEY               (Dedicated Bearer/X-API-Key for POST /api/dispatch if set)
  */
 
-const DRIVE_URL_REGEX =
-  /https?:\/\/(?:drive|docs)\.google\.com\/[^\s<>"]+/i;
+const MEDIA_URL_REGEX =
+  /https?:\/\/(?:(?:drive|docs)\.google\.com|(?:www\.|m\.|vm\.|vt\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|fb\.watch|facebook\.com|x\.com|twitter\.com))\/[^\s<>"]+|https?:\/\/[^\s<>"]+\.(?:mp4|mov|mkv|webm)(?:\?[^\s<>"]*)?/i;
 
 function constantTimeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -57,6 +58,15 @@ function detectMode(text) {
   if (/\B#?both\b|--mode\s+both\b/.test(lower)) return "both";
   if (/\B#?clip\b|--mode\s+clip\b/.test(lower)) return "clip";
   return "auto";
+}
+
+function detectFlags(text) {
+  const lower = text.toLowerCase();
+  let renderEngine = "auto";
+  if (/\B#?hyperframes\b|--engine\s+hyperframes\b/.test(lower)) renderEngine = "hyperframes";
+  else if (/\B#?fast\b|--engine\s+ffmpeg\b/.test(lower)) renderEngine = "ffmpeg";
+  const exportEditable = /\B#?(?:open|studio|editable)\b/.test(lower);
+  return { renderEngine, exportEditable };
 }
 
 async function sendTelegramReply(botToken, chatId, text) {
@@ -105,8 +115,8 @@ function buildInitialProgressText(mode) {
     "",
     "✅ 1. Job diterima dari Telegram",
     "⏳ 2. Menghubungi GitHub Actions runner...",
-    "⬜ 3. Unduh aset Drive / Google Docs",
-    "⬜ 4. AI Rule Parser & Transkripsi Whisper",
+    "⬜ 3. Unduh aset Drive / YT / TikTok",
+    "⬜ 4. AI Rule Parser & STT Groq / Whisper",
     "⬜ 5. Dead-Air Cut & Smart Crop 9:16",
     "⬜ 6. Render 1080x1920, Captions & -14 LUFS",
     "⬜ 7. Validasi & Kirim Hasil",
@@ -115,20 +125,124 @@ function buildInitialProgressText(mode) {
   ].join("\n");
 }
 
+async function dispatchGitHubCampaign(env, payload) {
+  const dispatchUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`;
+  return await fetch(dispatchUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "media-batch-studio-worker",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      event_type: "drive_campaign",
+      client_payload: payload,
+    }),
+  });
+}
+
+async function handleOpenDispatch(request, env) {
+  const expectedKey = env.OPEN_API_KEY || env.DISPATCH_SHARED_SECRET || "";
+  if (!expectedKey) {
+    return new Response(JSON.stringify({ ok: false, error: "API auth secret not configured" }), {
+      status: 403,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const apiKeyHeader = request.headers.get("X-API-Key") || "";
+  const provided = bearer || apiKeyHeader;
+  if (!constantTimeEqual(provided, expectedKey)) {
+    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response(JSON.stringify({ ok: false, error: "Invalid JSON body" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const sourceUrl = String(body.source_url || body.drive_url || "").trim();
+  if (!sourceUrl) {
+    return new Response(JSON.stringify({ ok: false, error: "source_url or drive_url required" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const allowedIds = parseAllowedChatIds(env.ALLOWED_TELEGRAM_CHAT_ID);
+  const fallbackChatId = Array.from(allowedIds)[0] || "";
+  const chatId = String(body.chat_id || fallbackChatId);
+  const ts = String(Math.floor(Date.now() / 1000));
+  let sig = "";
+  if (env.DISPATCH_SHARED_SECRET) {
+    sig = await hmacSha256Hex(env.DISPATCH_SHARED_SECRET, `${chatId}:${ts}:${sourceUrl}`);
+  }
+
+  const mode = String(body.mode || "auto");
+  let statusMsgId = "";
+  if (body.mirror_telegram !== false && env.TELEGRAM_BOT_TOKEN && chatId) {
+    const mid = await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, buildInitialProgressText(mode));
+    if (mid) statusMsgId = String(mid);
+  }
+
+  const ghResp = await dispatchGitHubCampaign(env, {
+    chat_id: chatId,
+    drive_url: sourceUrl,
+    brief_text: String(body.brief_text || "").slice(0, 4000),
+    mode,
+    render_engine: String(body.render_engine || "auto"),
+    export_editable: body.export_editable ? "true" : "false",
+    ts,
+    sig,
+    status_msg_id: statusMsgId,
+  });
+
+  if (!ghResp.ok) {
+    return new Response(JSON.stringify({ ok: false, github_status: ghResp.status }), {
+      status: 502,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  return new Response(JSON.stringify({ ok: true, dispatched: true, mode }), {
+    status: 202,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+
     if (request.method === "GET") {
-      return new Response(JSON.stringify({ ok: true, service: "media-batch-studio-bridge" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ ok: true, service: "media-batch-studio-bridge", version: "3.0" }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
     }
 
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
 
-    // 1. Optional Telegram Webhook secret header validation
+    if (url.pathname === "/api/dispatch") {
+      return handleOpenDispatch(request, env);
+    }
+
+    // Telegram Webhook handling
     if (env.TELEGRAM_WEBHOOK_SECRET) {
       const provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
       if (!constantTimeEqual(provided, env.TELEGRAM_WEBHOOK_SECRET)) {
@@ -151,7 +265,6 @@ export default {
     const chatId = String(msg.chat.id);
     const allowedIds = parseAllowedChatIds(env.ALLOWED_TELEGRAM_CHAT_ID);
     if (!allowedIds.has(chatId)) {
-      // Return 200 so Telegram stops retrying, without triggering GitHub Actions
       return new Response("Ignored", { status: 200 });
     }
 
@@ -160,7 +273,7 @@ export default {
       await sendTelegramReply(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        "Kirim link Google Drive (file video atau folder campaign) + brief singkat."
+        "Kirim link Google Drive/Docs, YouTube, TikTok, Reels, atau MP4 + brief singkat."
       );
       return new Response("OK", { status: 200 });
     }
@@ -170,33 +283,35 @@ export default {
         env.TELEGRAM_BOT_TOKEN,
         chatId,
         [
-          "Media Batch Studio siap!",
-          "Format: <link Google Drive> [brief / ketentuan opsional]",
-          "Mode opsional: #clip, #thread, atau #both",
+          "ClipCloud Studio Unified v3.0 siap!",
+          "Format: <link Drive/Docs/YT/TikTok/IG/MP4> [brief / ketentuan opsional]",
+          "Mode opsional: #clip, #thread, #both",
+          "Engine & Open Studio: #hyperframes, #fast, #studio (export editable ZIP)",
           "Contoh: https://drive.google.com/drive/folders/xxx Wajib mention @brand #promo",
         ].join("\n")
       );
       return new Response("OK", { status: 200 });
     }
 
-    const match = rawText.match(DRIVE_URL_REGEX);
+    const match = rawText.match(MEDIA_URL_REGEX);
     if (!match) {
       await sendTelegramReply(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        "Link Google Drive tidak ditemukan. Sertakan URL drive.google.com yang valid."
+        "Link media tidak ditemukan. Sertakan URL Drive/Docs, YouTube, TikTok, IG Reels, atau MP4."
       );
       return new Response("OK", { status: 200 });
     }
 
-    const driveUrl = match[0];
-    const briefText = rawText.replace(driveUrl, "").trim().slice(0, 4000);
+    const mediaUrl = match[0];
+    const briefText = rawText.replace(mediaUrl, "").trim().slice(0, 4000);
     const mode = detectMode(rawText);
+    const { renderEngine, exportEditable } = detectFlags(rawText);
     const ts = String(Math.floor(Date.now() / 1000));
 
     let sig = "";
     if (env.DISPATCH_SHARED_SECRET) {
-      sig = await hmacSha256Hex(env.DISPATCH_SHARED_SECRET, `${chatId}:${ts}:${driveUrl}`);
+      sig = await hmacSha256Hex(env.DISPATCH_SHARED_SECRET, `${chatId}:${ts}:${mediaUrl}`);
     }
 
     const statusMsgId = await sendTelegramReply(
@@ -205,28 +320,16 @@ export default {
       buildInitialProgressText(mode)
     );
 
-    const dispatchUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`;
-    const ghResp = await fetch(dispatchUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "media-batch-studio-worker",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        event_type: "drive_campaign",
-        client_payload: {
-          chat_id: chatId,
-          drive_url: driveUrl,
-          brief_text: briefText,
-          mode,
-          ts,
-          sig,
-          status_msg_id: statusMsgId ? String(statusMsgId) : "",
-        },
-      }),
+    const ghResp = await dispatchGitHubCampaign(env, {
+      chat_id: chatId,
+      drive_url: mediaUrl,
+      brief_text: briefText,
+      mode,
+      render_engine: renderEngine,
+      export_editable: exportEditable ? "true" : "false",
+      ts,
+      sig,
+      status_msg_id: statusMsgId ? String(statusMsgId) : "",
     });
 
     if (!ghResp.ok) {
@@ -240,7 +343,6 @@ export default {
       } else {
         await sendTelegramReply(env.TELEGRAM_BOT_TOKEN, chatId, errText);
       }
-      // Return 200 so Telegram does not retry and spam duplicate error replies
       return new Response("OK", { status: 200 });
     }
 

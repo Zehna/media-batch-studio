@@ -1,0 +1,16 @@
+{
+  "name": "kinetic_ugc_hybrid",
+  "default_palette": "ugc_slate_yellow",
+  "default_font_pairing": "bold_ugc_impact",
+  "zoom_scale": 1.07,
+  "cut_rhythm_sec": 2.1,
+  "grain_strength": 2,
+  "vignette_rad": "PI/12",
+  "subtitle_font_size": 50,
+  "subtitle_case": "title",
+  "broll_mode": "fullscreen",
+  "use_spec_badge": false,
+  "use_lower_third": false,
+  "sfx_gain_db": -16.0,
+  "hyperframes_caption_component": "caption-kinetic-slam"
+}

@@ -1,0 +1,60 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFBodyFont";
+      src: url("assets/fonts/body.ttf") format("truetype");
+      font-weight: 600;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .lt-wrap {
+      position: absolute;
+      left: 65px;
+      top: 950px;
+    }
+    .lt-card {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(28, 25, 23, 0.80);
+      border-radius: 8px;
+      overflow: hidden;
+      padding-right: 22px;
+    }
+    .lt-bar {
+      width: 5px;
+      height: 52px;
+      background: #D97706;
+      margin-right: 16px;
+    }
+    .lt-label {
+      color: #FFFFFF;
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: 30px;
+      font-weight: 600;
+    }
+  </style>
+  <div id="root" data-composition-id="lower-third" data-width="1080" data-height="1920">
+    <div id="lt-clip" class="clip lt-wrap" data-start="0" data-duration="__LT_DUR__">
+      <div id="lt-card" class="lt-card">
+        <div id="lt-accent" class="lt-bar"></div>
+        <span id="lt-label" class="lt-label" data-var-text="lowerText">__LT_TEXT__</span>
+      </div>
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const card = document.getElementById("lt-card");
+    const bar = document.getElementById("lt-accent");
+    if (card && vars.bgColor) card.style.background = vars.bgColor;
+    if (bar && vars.accentColor) bar.style.background = vars.accentColor;
+    const dur = __LT_DUR__;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#lt-card", { opacity: 0, x: -18 }, { opacity: 1, x: 0, duration: 0.18, ease: "power3.out" }, 0);
+    tl.fromTo("#lt-card", { opacity: 1 }, { opacity: 0, duration: 0.20, ease: "power2.in", immediateRender: false }, Math.max(0.2, dur - 0.20));
+    window.__timelines["lower-third"] = tl;
+  </script>
+</template>

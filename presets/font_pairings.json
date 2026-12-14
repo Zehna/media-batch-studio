@@ -1,0 +1,32 @@
+{
+  "editorial_luxury": {
+    "name": "editorial_luxury",
+    "hook_ttf": "PlayfairDisplay-Bold.ttf",
+    "body_ttf": "PlusJakartaSans-SemiBold.ttf",
+    "ass_font_name": "Plus Jakarta Sans SemiBold"
+  },
+  "modern_tech_clean": {
+    "name": "modern_tech_clean",
+    "hook_ttf": "PlusJakartaSans-ExtraBold.ttf",
+    "body_ttf": "Inter-SemiBold.ttf",
+    "ass_font_name": "Inter SemiBold"
+  },
+  "bold_ugc_impact": {
+    "name": "bold_ugc_impact",
+    "hook_ttf": "Montserrat-ExtraBold.ttf",
+    "body_ttf": "DMSans-Bold.ttf",
+    "ass_font_name": "DM Sans Bold"
+  },
+  "swiss_documentary": {
+    "name": "swiss_documentary",
+    "hook_ttf": "SpaceGrotesk-Bold.ttf",
+    "body_ttf": "Inter-SemiBold.ttf",
+    "ass_font_name": "Inter SemiBold"
+  },
+  "warm_humanist": {
+    "name": "warm_humanist",
+    "hook_ttf": "Lora-SemiBold.ttf",
+    "body_ttf": "NunitoSans-SemiBold.ttf",
+    "ass_font_name": "Nunito Sans SemiBold"
+  }
+}

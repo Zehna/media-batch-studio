@@ -1,0 +1,38 @@
+{
+  "skincare_navy": {
+    "name": "skincare_navy",
+    "dominant_60": "#0F172A",
+    "secondary_30": "#F8FAFC",
+    "accent_10": "#38BDF8",
+    "lut_file": "slay-05-portrait.cube",
+    "lut_opacity": 0.30,
+    "colorbalance": "rm=-0.02:bm=0.03"
+  },
+  "warm_editorial": {
+    "name": "warm_editorial",
+    "dominant_60": "#1C1917",
+    "secondary_30": "#FAF7F2",
+    "accent_10": "#D97706",
+    "lut_file": "slay-01-amber.cube",
+    "lut_opacity": 0.30,
+    "colorbalance": "rs=0.02:bs=-0.01"
+  },
+  "tech_obsidian": {
+    "name": "tech_obsidian",
+    "dominant_60": "#09090B",
+    "secondary_30": "#27272A",
+    "accent_10": "#10B981",
+    "lut_file": "slay-03-neon.cube",
+    "lut_opacity": 0.28,
+    "colorbalance": ""
+  },
+  "ugc_slate_yellow": {
+    "name": "ugc_slate_yellow",
+    "dominant_60": "#111827",
+    "secondary_30": "#F3F4F6",
+    "accent_10": "#FACC15",
+    "lut_file": "slay-04-film.cube",
+    "lut_opacity": 0.30,
+    "colorbalance": "rm=-0.02:bm=0.02"
+  }
+}

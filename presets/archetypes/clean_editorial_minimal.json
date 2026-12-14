@@ -1,0 +1,16 @@
+{
+  "name": "clean_editorial_minimal",
+  "default_palette": "skincare_navy",
+  "default_font_pairing": "editorial_luxury",
+  "zoom_scale": 1.06,
+  "cut_rhythm_sec": 3.0,
+  "grain_strength": 2,
+  "vignette_rad": "PI/11",
+  "subtitle_font_size": 48,
+  "subtitle_case": "sentence",
+  "broll_mode": "pip",
+  "use_spec_badge": false,
+  "use_lower_third": false,
+  "sfx_gain_db": -17.0,
+  "hyperframes_caption_component": "caption-editorial-emphasis"
+}
