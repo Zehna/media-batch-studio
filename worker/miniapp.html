@@ -66,7 +66,7 @@
       max-width: 480px;
       margin: 0 auto;
       min-height: var(--tg-viewport-stable-height, 100dvh);
-      padding: calc(var(--safe-top) + 10px) 14px calc(var(--safe-bottom) + 88px);
+      padding: calc(var(--safe-top) + 6px) 14px calc(var(--safe-bottom) + 84px);
     }
 
     /* Header */
@@ -75,7 +75,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      margin-bottom: 12px;
+      margin-bottom: 9px;
     }
     .brand-title {
       font-size: 18px;
@@ -141,7 +141,7 @@
       border: 1px solid var(--border-hairline);
       border-radius: 12px;
       box-shadow: var(--inner-glow);
-      margin-bottom: 14px;
+      margin-bottom: 10px;
     }
     .tab-pill-bg {
       position: absolute;
@@ -1734,12 +1734,17 @@ Authorization: Bearer &lt;SECRET&gt;
             render_engine: state.render_engine,
             framing: state.framing,
             subtitle_style: state.subtitle_style,
+            motion_intensity: state.motion_level,
             motion_level: state.motion_level,
+            clip_count: state.max_clips,
             max_clips: state.max_clips,
+            duration: state.duration_preset,
             duration_preset: state.duration_preset,
+            broll_sfx: state.broll_enabled,
             broll_enabled: state.broll_enabled,
             dead_air_cut: state.dead_air_cut,
             export_editable: state.export_editable,
+            preset: state.activeArchetype || state.recipe || "",
             auto_publish: state.auto_publish,
           }),
         });
@@ -1966,10 +1971,12 @@ Authorization: Bearer &lt;SECRET&gt;
             override_hook: (document.getElementById("qeHookInput").value || "").trim(),
             typo_fixes: (document.getElementById("qeTypoInput").value || "").trim(),
             subtitle_style: SUB_OPTIONS[state.qeSubIdx].id,
+            motion_intensity: MOTION_OPTIONS[state.qeMotionIdx].id,
             motion_level: MOTION_OPTIONS[state.qeMotionIdx].id,
             render_engine: state.render_engine,
             framing: state.framing,
             export_editable: state.export_editable,
+            preset: state.activeArchetype || state.recipe || "",
           }),
         });
         const data = await resp.json().catch(() => ({}));

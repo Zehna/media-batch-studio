@@ -68,6 +68,20 @@ def _resolve_logo(logos: list[Path], preferred_name: str | None) -> Path | None:
     return logos[0]
 
 
+def _load_studio_config() -> dict:
+    """Parse nested `studio_config` / `studio_config_json` passed via GitHub dispatch."""
+    import json
+
+    raw = os.getenv("STUDIO_CONFIG_JSON", "").strip()
+    if not raw or raw in {"null", "undefined"}:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def apply_typo_fixes(words: list[WordToken], typo_spec: str) -> list[WordToken]:
     """Apply line-by-line `OLD -> NEW` subtitle typo overrides from Quick Edit modal."""
     if not words or not (typo_spec or "").strip():
@@ -138,11 +152,13 @@ def run_pipeline(
     REDACTOR.register(brief_text)
     REDACTOR.register(chat_id)
 
+    scfg = _load_studio_config()
+    eff_mode = str(scfg.get("mode") or mode or "auto").strip() or "auto"
     tracker = ProgressTracker(
         chat_id=chat_id,
         status_msg_id=status_msg_id or os.getenv("STATUS_MSG_ID"),
         enabled=not dry_run,
-        mode_label=mode or "auto",
+        mode_label=eff_mode,
     )
     cur_stage = 0
     cur_pct = 15
@@ -190,7 +206,7 @@ def run_pipeline(
         # 3. Layer 1: Campaign Rule Extractor
         cur_stage, cur_pct = 2, 38
         tracker.update(cur_stage, cur_pct, detail="Membaca ketentuan brief...", eta_hint="~1.5 menit")
-        req_mode = "clip" if mode == "multi_clip" else mode
+        req_mode = "clip" if eff_mode == "multi_clip" else eff_mode
         rules = parse_campaign_rules(
             brief_docs=assets.brief_docs,
             telegram_brief=brief_text,
@@ -245,35 +261,42 @@ def run_pipeline(
             else:
                 scene_times = []
 
-            raw_max_clips = os.getenv("MAX_CLIPS", "1").strip()
+            raw_max_clips = str(scfg.get("clip_count") or os.getenv("MAX_CLIPS", "1")).strip()
             max_clips = max(1, min(10, int(raw_max_clips))) if raw_max_clips.isdigit() else 1
-            if mode == "multi_clip" and max_clips == 1:
+            if eff_mode == "multi_clip" and max_clips == 1:
                 max_clips = 3
 
             valid_frames = {"auto_asd", "auto_face", "split_screen", "blur_fit", "center_crop", "original"}
-            req_frame = os.getenv("FRAMING_MODE", "auto_asd").strip()
+            req_frame = str(scfg.get("framing") or os.getenv("FRAMING_MODE", "auto_asd")).strip()
             framing_mode = req_frame if req_frame in valid_frames else "auto_asd"
-            req_engine = os.getenv("RENDER_ENGINE", "auto").strip()
+            req_engine = str(scfg.get("render_engine") or os.getenv("RENDER_ENGINE", "auto")).strip()
             render_engine = req_engine if req_engine in {"auto", "ffmpeg", "hyperframes"} else "auto"
-            export_editable = os.getenv("EXPORT_EDITABLE", "").strip().lower() in {"1", "true", "yes"}
-            req_sub = os.getenv("SUBTITLE_STYLE", "editorial").strip()
+            raw_export = scfg.get("export_editable", os.getenv("EXPORT_EDITABLE", ""))
+            export_editable = str(raw_export).strip().lower() in {"1", "true", "yes"}
+            req_sub = str(scfg.get("subtitle_style") or os.getenv("SUBTITLE_STYLE", "editorial")).strip()
             subtitle_style = req_sub if req_sub in {"editorial", "karaoke", "clean_box", "none"} else "editorial"
-            req_motion = os.getenv("MOTION_LEVEL", "dynamic").strip()
+            req_motion = str(
+                scfg.get("motion_intensity") or os.getenv("MOTION_LEVEL", "dynamic")
+            ).strip()
             motion_level = req_motion if req_motion in {"off", "clean", "dynamic"} else "dynamic"
-            req_dur = os.getenv("DURATION_PRESET", "standard").strip()
+            req_dur = str(scfg.get("duration") or os.getenv("DURATION_PRESET", "standard")).strip()
             duration_preset = req_dur if req_dur in {"short", "standard", "long"} else "standard"
-            broll_enabled = os.getenv("BROLL_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
-            dead_air_enabled = os.getenv("DEAD_AIR_CUT", "true").strip().lower() not in {"0", "false", "no"}
-            override_hook = os.getenv("OVERRIDE_HOOK", "").strip()
-            typo_fixes = os.getenv("TYPO_FIXES", "").strip()
+            raw_broll = scfg.get("broll_sfx", os.getenv("BROLL_ENABLED", "true"))
+            broll_enabled = str(raw_broll).strip().lower() not in {"0", "false", "no"}
+            raw_dead = scfg.get("dead_air_cut", os.getenv("DEAD_AIR_CUT", "true"))
+            dead_air_enabled = str(raw_dead).strip().lower() not in {"0", "false", "no"}
+            ai_style_mode = str(scfg.get("ai_mode") or os.getenv("AI_MODE", "viral")).strip() or "viral"
+            req_preset = str(scfg.get("preset") or os.getenv("PRESET_ARCHETYPE", "")).strip()
+            override_hook = str(scfg.get("override_hook") or os.getenv("OVERRIDE_HOOK", "")).strip()
+            typo_fixes = str(scfg.get("typo_fixes") or os.getenv("TYPO_FIXES", "")).strip()
             miniapp_url = os.getenv("MINIAPP_URL", "").strip()
 
             if max_clips > 1:
                 job_spec = JobSpec(
                     source_url=drive_url,
                     brief_text=brief_text,
-                    pipeline_mode=mode,
-                    clip_style_mode=os.getenv("AI_MODE", "viral").strip() or "viral",
+                    pipeline_mode=eff_mode,
+                    clip_style_mode=ai_style_mode,
                     render_engine=render_engine,
                     framing=framing_mode,
                     subtitle_style=subtitle_style,
@@ -289,6 +312,12 @@ def run_pipeline(
                 single_cue = direct_video_cues(words, max(1.0, info.duration), rules, scene_times=scene_times)
                 if req_frame in valid_frames:
                     single_cue.framing_mode = framing_mode
+                if req_preset and req_preset in ARCHETYPES:
+                    single_cue.archetype = req_preset
+                    prof = get_archetype(req_preset)
+                    single_cue.palette_name = prof.default_palette
+                    single_cue.font_pairing = prof.default_font_pairing
+                    single_cue.color_lut = get_palette(prof.default_palette).lut_file
                 single_cue.subtitle_style = subtitle_style
                 single_cue.motion_level = motion_level
                 cue_sheets = [single_cue]

@@ -850,5 +850,43 @@ def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -
 
     worker_src = (PROJECT_ROOT / "worker" / "index.js").read_text(encoding="utf-8")
     assert "If-None-Match" in worker_src and "status: 304" in worker_src and "MINIAPP_ETAG" in worker_src
+    assert "buildDispatchPayload" in worker_src
+    assert "readGitHubErrorDetail" in worker_src
+    assert "exceeds 8 top-level keys guard" in worker_src
+
+    # Verify buildDispatchPayload emits <= 8 top-level keys and packs options inside `studio_config`,
+    # and readGitHubErrorDetail extracts GitHub JSON `message` cleanly while redacting secrets.
+    js_check = (
+        'const fs=require("fs");'
+        'const src=fs.readFileSync("worker/index.js","utf8");'
+        'const s=src.indexOf("function buildDispatchPayload");'
+        'const e=src.indexOf("async function dispatchGitHubCampaign");'
+        'const fn=new Function(src.slice(s, e) + "; return { buildDispatchPayload, readGitHubErrorDetail };");'
+        'const { buildDispatchPayload, readGitHubErrorDetail } = fn();'
+        'const p=buildDispatchPayload({chatId:"1",mediaUrl:"https://a.com",briefText:"x",preset:{mode:"both",engine:"hyperframes",framing:"auto_asd",studio:true,clips:5},body:{ai_mode:"viral",motion_intensity:"dynamic",duration:"short",broll_sfx:false,preset:"kinetic_ugc_hybrid",override_hook:"H",typo_fixes:"A -> B"},ts:"123",sig:"abc",statusMsgId:"9"});'
+        'const k=Object.keys(p);'
+        'if(k.length>8) throw new Error("Too many keys: "+k.length);'
+        'for(const f of ["mode","render_engine","ai_mode","framing","subtitle_style","motion_intensity","clip_count","duration","broll_sfx","export_editable","preset"]) {'
+        '  if(!(f in p.studio_config)) throw new Error("Missing studio_config key: "+f);'
+        '}'
+        'if(p.studio_config.render_engine!=="hyperframes" || p.studio_config.clip_count!=="5" || p.studio_config.broll_sfx!=="false") throw new Error("Bad studio_config values");'
+        '(async()=>{ '
+        '  const fakeResp={text: async()=>JSON.stringify({message:"Validation Failed",errors:[{message:"You cannot send more than 10 properties"}],token:"ghp_secret12345"})};'
+        '  const d=await readGitHubErrorDetail(fakeResp,{GITHUB_DISPATCH_TOKEN:"my_pat_999"});'
+        '  if(!d.includes("Validation Failed") || d.includes("ghp_secret12345")) throw new Error("Bad error detail: "+d);'
+        '  console.log("PAYLOAD_KEYS=" + k.length + " ERR=" + d);'
+        '})();'
+    )
+    res_node = subprocess.run(["node", "-e", js_check], cwd=str(PROJECT_ROOT), capture_output=True, text=True, check=True)
+    assert "PAYLOAD_KEYS=8" in res_node.stdout
+
+    wf_src = (PROJECT_ROOT / ".github" / "workflows" / "pipeline.yml").read_text(encoding="utf-8")
+    assert "client_payload.studio_config.render_engine" in wf_src
+    assert "studio_config_json" in wf_src
+
+    from src.main import _load_studio_config
+    monkeypatch.setenv("STUDIO_CONFIG_JSON", '{"mode":"multi_clip","clip_count":"3","preset":"documentary_calm"}')
+    scfg = _load_studio_config()
+    assert scfg["mode"] == "multi_clip" and scfg["clip_count"] == "3" and scfg["preset"] == "documentary_calm"
 
 

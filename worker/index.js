@@ -449,7 +449,76 @@ async function cancelActiveRuns(env) {
   return `🛑 Menghentikan <b>${cancelled}/${active.length}</b> run aktif di GitHub Actions.`;
 }
 
+function buildDispatchPayload({
+  chatId,
+  mediaUrl,
+  briefText,
+  preset,
+  body = {},
+  ts,
+  sig,
+  statusMsgId = "",
+}) {
+  // GitHub POST /repos/{owner}/{repo}/dispatches strictly limits client_payload to <= 10 properties;
+  // keep top-level keys <= 8 and pack all Studio parameters into nested `studio_config`.
+  return {
+    chat_id: String(chatId || ""),
+    drive_url: String(mediaUrl || ""),
+    brief_text: String(briefText || "").slice(0, 4000),
+    mode: String(preset.mode || "auto"),
+    ts: String(ts || ""),
+    sig: String(sig || ""),
+    status_msg_id: String(statusMsgId || ""),
+    studio_config: {
+      mode: String(preset.mode || "auto"),
+      render_engine: String(preset.engine || "auto"),
+      ai_mode: String(body.ai_mode || "viral"),
+      framing: String(preset.framing || "auto_asd"),
+      subtitle_style: String(body.subtitle_style || "editorial"),
+      motion_intensity: String(body.motion_intensity || body.motion_level || "dynamic"),
+      clip_count: String(body.clip_count || preset.clips || 1),
+      duration: String(body.duration || body.duration_preset || "standard"),
+      broll_sfx: (body.broll_sfx === false || body.broll_enabled === false) ? "false" : "true",
+      dead_air_cut: body.dead_air_cut === false ? "false" : "true",
+      export_editable: preset.studio ? "true" : "false",
+      preset: String(body.preset || body.recipe || body.activeArchetype || ""),
+      override_hook: String(body.override_hook || "").slice(0, 120),
+      typo_fixes: String(body.typo_fixes || "").slice(0, 1000),
+    },
+  };
+}
+
+async function readGitHubErrorDetail(ghResp, env) {
+  let raw = "";
+  try {
+    raw = await ghResp.text();
+  } catch {
+    return "";
+  }
+  let msg = raw;
+  try {
+    const parsed = JSON.parse(raw);
+    const parts = [];
+    if (parsed?.message) parts.push(String(parsed.message));
+    if (Array.isArray(parsed?.errors)) {
+      for (const e of parsed.errors.slice(0, 2)) {
+        if (typeof e === "string") parts.push(e);
+        else if (e?.message) parts.push(String(e.message));
+      }
+    }
+    if (parts.length) msg = parts.join(" · ");
+  } catch {}
+  for (const sec of [env?.GITHUB_DISPATCH_TOKEN, env?.TELEGRAM_BOT_TOKEN, env?.DISPATCH_SHARED_SECRET, env?.OPEN_API_KEY]) {
+    if (sec && String(sec).length >= 6) msg = msg.split(String(sec)).join("[REDACTED]");
+  }
+  msg = msg.replace(/\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]+/g, "[REDACTED]").replace(/\s+/g, " ").trim();
+  return msg ? msg.slice(0, 160) : "";
+}
+
 async function dispatchGitHubCampaign(env, payload) {
+  if (Object.keys(payload || {}).length > 8) {
+    throw new Error("client_payload exceeds 8 top-level keys guard");
+  }
   const dispatchUrl = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`;
   return await fetch(dispatchUrl, {
     method: "POST",
@@ -569,30 +638,28 @@ async function handleApiGenerate(request, env, origin, isRerender = false) {
     if (mid) statusMsgId = String(mid);
   }
 
-  const ghResp = await dispatchGitHubCampaign(env, {
-    chat_id: chatId,
-    drive_url: sourceUrl,
-    brief_text: String(body.brief_text || "").slice(0, 4000),
-    mode: preset.mode,
-    ai_mode: String(body.ai_mode || "viral"),
-    render_engine: preset.engine,
-    framing: preset.framing,
-    subtitle_style: String(body.subtitle_style || "editorial"),
-    motion_level: String(body.motion_level || "dynamic"),
-    duration_preset: String(body.duration_preset || "standard"),
-    max_clips: String(preset.clips),
-    broll_enabled: body.broll_enabled === false ? "false" : "true",
-    dead_air_cut: body.dead_air_cut === false ? "false" : "true",
-    export_editable: preset.studio ? "true" : "false",
-    override_hook: String(body.override_hook || "").slice(0, 120),
-    typo_fixes: String(body.typo_fixes || "").slice(0, 1000),
-    ts,
-    sig,
-    status_msg_id: statusMsgId,
-  });
+  const ghResp = await dispatchGitHubCampaign(
+    env,
+    buildDispatchPayload({
+      chatId,
+      mediaUrl: sourceUrl,
+      briefText: body.brief_text || "",
+      preset,
+      body,
+      ts,
+      sig,
+      statusMsgId,
+    })
+  );
 
   if (!ghResp.ok) {
-    return jsonResp({ ok: false, error: `GitHub Actions HTTP ${ghResp.status}` }, 502);
+    const ghDetail = await readGitHubErrorDetail(ghResp, env);
+    const errSummary = `GitHub Actions HTTP ${ghResp.status}${ghDetail ? `: ${ghDetail}` : ""}`;
+    const errText = `❌ Gagal memicu ${escapeHtml(errSummary)}`;
+    if (statusMsgId && env.TELEGRAM_BOT_TOKEN && chatId) {
+      await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMsgId, errText);
+    }
+    return jsonResp({ ok: false, error: errSummary }, 502);
   }
   return jsonResp({ ok: true, dispatched: true, mode: preset.mode, rerender: isRerender }, 202);
 }
@@ -894,25 +961,25 @@ export default {
       }
     );
 
-    const ghResp = await dispatchGitHubCampaign(env, {
-      chat_id: chatId,
-      drive_url: mediaUrl,
-      brief_text: briefText,
-      mode: finalPreset.mode,
-      render_engine: finalPreset.engine,
-      framing: finalPreset.framing,
-      max_clips: String(finalPreset.clips),
-      export_editable: finalPreset.studio ? "true" : "false",
-      ts,
-      sig,
-      status_msg_id: statusMsgId ? String(statusMsgId) : "",
-    });
+    const ghResp = await dispatchGitHubCampaign(
+      env,
+      buildDispatchPayload({
+        chatId,
+        mediaUrl,
+        briefText,
+        preset: finalPreset,
+        ts,
+        sig,
+        statusMsgId,
+      })
+    );
 
     if (!ghResp.ok) {
+      const ghDetail = await readGitHubErrorDetail(ghResp, env);
       const hint =
         ghResp.status === 403
           ? "Token GITHUB_DISPATCH_TOKEN butuh izin 'Contents: Read and write' & 'Actions: Read and write'."
-          : "Periksa token & nama repo.";
+          : ghDetail || "Periksa token & nama repo.";
       const errText = `❌ Gagal memicu GitHub Actions (HTTP ${ghResp.status}). ${escapeHtml(hint)}`;
       const edited = await editTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMsgId, errText);
       if (!edited) {
