@@ -895,15 +895,16 @@ def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -
     assert scfg["mode"] == "multi_clip" and scfg["clip_count"] == "3" and scfg["preset"] == "documentary_calm"
 
 
-def test_campaign_engine_v4_three_gates(tmp_path: Path) -> None:
-    """Verify Gate 1 RapidOCR Triage, Gate 2 Bandpass + Proofreader + Hook, and Gate 3 Brand/SafeZone Validator."""
+def test_campaign_engine_v4_three_gates(tmp_path: Path, monkeypatch) -> None:
+    """Verify Gate 1 RapidOCR Triage, Gate 2 Bandpass + Glossary STT + Proofreader + Hook, and Gate 3 Brand/SafeZone Validator."""
     import inspect
 
+    from src import stt_router
     from src.director import _build_editorial_hook_fallback, _deterministic_glossary_repair
     from src.editor.burned_captions import detect_burned_captions_v4
     from src.editor.hyperframes_builder import build_hyperframes_project, run_hyperframes_qa
     from src.rule_parser import extract_brand_glossary_and_specs
-    from src.stt_router import _extract_groq_mp3_chunks
+    from src.stt_router import _extract_groq_mp3_chunks, transcribe_audio_smart
 
     # --- Gate 1: RapidOCR Burned-In Caption Triage ---
     clean_mp4 = tmp_path / "clean_source.mp4"
@@ -952,13 +953,34 @@ def test_campaign_engine_v4_three_gates(tmp_path: Path) -> None:
     assert burned_triage.hits >= 2
     assert any("KAHF" in t.upper() for t in burned_triage.detected_texts)
 
-    # --- Gate 2: Bandpass Filter + Glossary Extractor + STT Repair + Editorial Hook ---
+    # --- Gate 2: Bandpass Filter + Glossary STT Injection + Repair + Editorial Hook ---
     stt_src = inspect.getsource(_extract_groq_mp3_chunks)
     assert "highpass=f=180" in stt_src and "lowpass=f=3800" in stt_src
     bp_dir = tmp_path / "bp_audio"
     bp_dir.mkdir(parents=True, exist_ok=True)
     mp3_chunks = _extract_groq_mp3_chunks(burned_mp4, bp_dir, preprocess_vocals=True)
     assert len(mp3_chunks) == 1 and mp3_chunks[0][0].is_file() and mp3_chunks[0][0].stat().st_size > 200
+
+    # Verify `brand_glossary` forwards verbatim into Groq `initial_prompt` & `faster-whisper` fallback
+    captured_groq_prompts: list[str] = []
+    monkeypatch.setenv("GROQ_API_KEY", "test_groq_key_v4")
+    monkeypatch.setattr(stt_router, "_extract_groq_mp3_chunks", lambda *a, **kw: [(mp3_chunks[0][0], 0.0)])
+
+    def _fake_groq_call(audio_path, api_key, language="auto", initial_prompt="", max_retries=3):
+        captured_groq_prompts.append(initial_prompt)
+        return {"words": [{"word": "Kahf", "start": 0.1, "end": 0.5}]}
+
+    monkeypatch.setattr(stt_router, "_call_groq_audio_file", _fake_groq_call)
+    groq_toks = transcribe_audio_smart(
+        burned_mp4,
+        total_duration=2.5,
+        workdir=tmp_path,
+        brand_glossary=["Sunscreen Kahf Biru", "SPF 30 PA+++"],
+    )
+    assert len(groq_toks) == 1 and groq_toks[0].word == "Kahf"
+    assert captured_groq_prompts and "Sunscreen Kahf Biru" in captured_groq_prompts[0]
+    assert "SPF 30 PA+++" in captured_groq_prompts[0]
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
     glossary, badges = extract_brand_glossary_and_specs(
         "Brief campaign Sunscreen Kahf Biru SPF 30 PA+++ No White Cast Ringan di kulit.\n"
@@ -1050,7 +1072,7 @@ def test_campaign_engine_v4_three_gates(tmp_path: Path) -> None:
     assert rep_typo.passed is False
     assert any("Brand Spelling" in e for e in rep_typo.errors)
 
-    # HyperFrames Staggered Badges + Burned-Caption Hard-Skip Lint Check
+    # HyperFrames Staggered `spec_badges.html` + Micro-Zoom + Burned-Caption Hard-Skip Lint Check
     hf_v4 = tmp_path / "hf_v4"
     build_hyperframes_project(
         reframed_video=base_5s,
@@ -1059,9 +1081,13 @@ def test_campaign_engine_v4_three_gates(tmp_path: Path) -> None:
         assets_dir=ASSETS_DIR,
         project_dir=hf_v4,
     )
-    assert (hf_v4 / "compositions" / "spec-badge.html").is_file()
-    assert (hf_v4 / "compositions" / "spec-badge-1.html").is_file()
-    assert (hf_v4 / "compositions" / "spec-badge-2.html").is_file()
+    spec_comp = hf_v4 / "compositions" / "spec_badges.html"
+    assert spec_comp.is_file()
+    spec_html = spec_comp.read_text(encoding="utf-8")
+    assert "SPF 30 PA+++" in spec_html and "NO WHITE CAST" in spec_html and "0.350" in spec_html
+    index_html = (hf_v4 / "index.html").read_text(encoding="utf-8")
+    assert 'data-composition-src="compositions/spec_badges.html"' in index_html
+    assert "scale: 1.05" in index_html
     assert not (hf_v4 / "compositions" / "captions.html").exists()
     qa = run_hyperframes_qa(hf_v4, timeout_sec=120)
     assert qa["lint_ok"], f"HyperFrames v4 lint failed: {qa['lint_raw']}"

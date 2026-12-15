@@ -1,0 +1,68 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFBodyFont";
+      src: url("assets/fonts/body.ttf") format("truetype");
+      font-weight: 600;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .spec-stack {
+      position: absolute;
+      left: 120px;
+      top: 860px;
+      width: 600px;
+      max-height: 240px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 14px;
+    }
+    .spec-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      max-width: 600px;
+      padding: 13px 22px;
+      border-radius: 12px;
+      background: rgba(7, 10, 18, 0.74);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.20);
+      color: #FFFFFF;
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.26);
+    }
+    .spec-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #F59E0B;
+      flex-shrink: 0;
+    }
+  </style>
+  <div id="root" data-composition-id="spec_badges" data-width="1080" data-height="1920">
+    <div id="spec-badges-stack" class="clip spec-stack" data-start="0" data-duration="__SPEC_DUR__">
+__SPEC_ITEMS_HTML__
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const accent = vars.accentColor || "#F59E0B";
+    document.querySelectorAll(".spec-dot").forEach((el) => {
+      el.style.background = accent;
+    });
+    const dur = __SPEC_DUR__;
+    const tl = gsap.timeline({ paused: true });
+    __SPEC_TWEENS_JS__
+    window.__timelines["spec_badges"] = tl;
+  </script>
+</template>

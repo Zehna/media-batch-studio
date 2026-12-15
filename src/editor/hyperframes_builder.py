@@ -227,35 +227,56 @@ def build_hyperframes_project(
             f'data-variable-values="{var_json}" data-width="1080" data-height="1920"></div>'
         )
 
-    # Track 3 (+7/8): Staggered Product Spec Badges in 2nd half (or fallback lower-third)
+    # Track 3: Staggered Product Spec Callouts (`spec_badges.html`, 0.35s stagger in 2nd half) OR Subtle Lower-Third
     spec_items = [s.strip() for s in (cue_sheet.product_spec_badges or []) if str(s).strip()][:3]
     if not spec_items and cue_sheet.spec_badge_text and cue_sheet.spec_badge_text.strip():
         spec_items = [cue_sheet.spec_badge_text.strip()]
 
-    if spec_items and dur >= 4.2 and (tpl_dir / "spec-badge.html").is_file():
-        tpl_spec = (tpl_dir / "spec-badge.html").read_text(encoding="utf-8")
-        spec_base_st = max(2.8, min(dur - 1.8, max(float(cue_sheet.spec_badge_time), dur * 0.45)))
-        for b_idx, b_text in enumerate(spec_items):
-            st_i = spec_base_st + (b_idx * 0.35)
-            sp_dur = min(2.4, dur - st_i)
-            if sp_dur < 0.9:
-                continue
-            comp_id = "spec-badge" if b_idx == 0 else f"spec-badge-{b_idx}"
-            track_idx = 3 if b_idx == 0 else (6 + b_idx)
-            spec_y = 860 + (b_idx * 72)
-            rendered_spec = (
-                tpl_spec.replace("__COMP_ID__", comp_id)
-                .replace("__SPEC_Y__", str(spec_y))
-                .replace("__SPEC_DUR__", f"{sp_dur:.3f}")
-                .replace("__SPEC_TEXT__", html.escape(b_text))
+    micro_zoom_js = ""
+    if spec_items and dur >= 4.2 and (tpl_dir / "spec_badges.html").is_file():
+        tpl_specs = (tpl_dir / "spec_badges.html").read_text(encoding="utf-8")
+        spec_base_st = max(2.6, min(dur - 1.8, dur * 0.50))
+        sp_dur = min(3.6, max(1.2, dur - spec_base_st - 0.10))
+        if sp_dur >= 1.1:
+            badge_divs: list[str] = []
+            badge_tweens: list[str] = []
+            for b_idx, b_text in enumerate(spec_items):
+                stagger_t = b_idx * 0.35
+                badge_divs.append(
+                    f'      <div id="spec-item-{b_idx}" class="spec-pill">'
+                    f'<span class="spec-dot"></span>'
+                    f'<span id="spec-text-{b_idx}">{html.escape(b_text)}</span></div>'
+                )
+                badge_tweens.append(
+                    f'tl.fromTo("#spec-item-{b_idx}", {{ opacity: 0, x: -24 }}, '
+                    f'{{ opacity: 1, x: 0, duration: 0.18, ease: "power3.out" }}, {stagger_t:.3f});'
+                )
+                badge_tweens.append(
+                    f'tl.fromTo("#spec-item-{b_idx}", {{ opacity: 1 }}, '
+                    f'{{ opacity: 0, duration: 0.20, ease: "power2.in", immediateRender: false }}, '
+                    f'Math.max({stagger_t + 0.25:.3f}, dur - 0.22));'
+                )
+            rendered_specs = (
+                tpl_specs.replace("__SPEC_DUR__", f"{sp_dur:.3f}")
+                .replace("__SPEC_ITEMS_HTML__", "\n".join(badge_divs))
+                .replace("__SPEC_TWEENS_JS__", "\n    ".join(badge_tweens))
             )
-            (comp_dir / f"{comp_id}.html").write_text(rendered_spec, encoding="utf-8")
-            spec_vars = html.escape(json.dumps({"specText": b_text, "accentColor": active_accent}))
+            (comp_dir / "spec_badges.html").write_text(rendered_specs, encoding="utf-8")
+            spec_vars = html.escape(json.dumps({"accentColor": active_accent, "badges": spec_items}))
             hosts.append(
-                f'      <div id="{comp_id}" data-composition-id="{comp_id}" data-composition-src="compositions/{comp_id}.html" '
-                f'data-start="{st_i:.3f}" data-duration="{sp_dur:.3f}" data-track-index="{track_idx}" data-track-kind="graphics" '
+                f'      <div id="spec_badges" data-composition-id="spec_badges" data-composition-src="compositions/spec_badges.html" '
+                f'data-start="{spec_base_st:.3f}" data-duration="{sp_dur:.3f}" data-track-index="3" data-track-kind="graphics" '
                 f'data-variable-values="{spec_vars}" data-width="1080" data-height="1920"></div>'
             )
+            if cue_sheet.motion_level != "off":
+                mz_in = min(1.2, sp_dur * 0.55)
+                mz_out = min(0.8, max(0.3, sp_dur - mz_in))
+                micro_zoom_js = (
+                    f'      mainTl.fromTo("#base-video", {{ scale: 1.0, transformOrigin: "50% 42%" }}, '
+                    f'{{ scale: 1.05, duration: {mz_in:.3f}, ease: "power1.out" }}, {spec_base_st:.3f});\n'
+                    f'      mainTl.to("#base-video", {{ scale: 1.0, duration: {mz_out:.3f}, ease: "power1.inOut" }}, '
+                    f'{spec_base_st + mz_in:.3f});\n'
+                )
     elif cue_sheet.lower_third_text and dur >= 4.2 and (tpl_dir / "lower-third.html").is_file():
         lt_st = min(3.3, max(0.5, dur * 0.25))
         lt_dur = min(2.5, dur - lt_st)
@@ -390,7 +411,8 @@ def build_hyperframes_project(
     </div>
     <script>
       window.__timelines = window.__timelines || {{}};
-      window.__timelines["main"] = gsap.timeline({{ paused: true }});
+      const mainTl = gsap.timeline({{ paused: true }});
+{micro_zoom_js}      window.__timelines["main"] = mainTl;
     </script>
   </body>
 </html>
