@@ -35,6 +35,8 @@ class CampaignRules(BaseModel):
     preferred_lut: str = "slay-05-portrait.cube"
     watermark_filename: str | None = None
     campaign_summary: str = ""
+    brand_glossary: list[str] = Field(default_factory=list)
+    product_spec_badges: list[str] = Field(default_factory=list)
 
     @field_validator("required_hashtags", mode="before")
     @classmethod
@@ -123,6 +125,7 @@ class DirectorCueSheet(BaseModel):
     hook_banner_text: str = "POIN PENTING YANG JARANG DIBAHAS"
     spec_badge_text: str | None = None
     spec_badge_time: float = Field(default=3.6, ge=0.0)
+    product_spec_badges: list[str] = Field(default_factory=list)
     lower_third_text: str | None = None
     color_lut: str = "slay-05-portrait.cube"
     grain_strength: int = Field(default=2, ge=0, le=8)
@@ -130,6 +133,9 @@ class DirectorCueSheet(BaseModel):
     render_engine: RenderEngine = "auto"
     motion_level: MotionLevel = "clean"
     subtitle_style: SubtitleStyleMode = "editorial"
+    execution_mode: Literal["full_production", "brand_wrap_polish"] = "full_production"
+    has_burned_captions: bool = False
+    captions_rendered: bool = True
     zoom_cues: list[ZoomCue] = Field(default_factory=list)
     broll_cues: list[BRollCue] = Field(default_factory=list)
     sfx_cues: list[SfxCue] = Field(default_factory=list)

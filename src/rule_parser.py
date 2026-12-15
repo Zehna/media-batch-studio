@@ -118,6 +118,7 @@ def _heuristic_parse_rules(
     accent = accent_match.group(0).upper() if accent_match else ""
 
     watermark = logo_files[0].name if logo_files else None
+    glossary, spec_badges = extract_brand_glossary_and_specs(corpus, mentions, hashtags)
 
     return CampaignRules(
         platform_targets=platforms,
@@ -131,7 +132,85 @@ def _heuristic_parse_rules(
         preferred_lut=preferred_lut,
         watermark_filename=watermark,
         campaign_summary=corpus[:400] if corpus else "Default clipper campaign",
+        brand_glossary=glossary,
+        product_spec_badges=spec_badges,
     )
+
+
+def extract_brand_glossary_and_specs(
+    corpus: str,
+    mentions: list[str],
+    hashtags: list[str],
+) -> tuple[list[str], list[str]]:
+    """
+    Extract brief-grounded Brand Glossary (brands, products, claims, CTAs) for Groq/Whisper prompt
+    grounding + Gemini Proofreader, plus 2-3 concise Product Spec Callout pills.
+    """
+    glossary: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add_term(term: str) -> None:
+        clean = re.sub(r"\s+", " ", term.strip(" .,:;\"'()[]"))
+        if 2 <= len(clean) <= 36 and clean.lower() not in seen_low:
+            seen_low.add(clean.lower())
+            glossary.append(clean)
+
+    for m in mentions:
+        _add_term(m.lstrip("@"))
+
+    # Capture Title-case / product names near Brief / Brand / Produk / Objective headers
+    for pat in (
+        r"(?:brief\s*[-:]\s*|brand\s*[-:]\s*|produk\s*[-:]\s*|tentang\s+produk\s+)([A-Za-z0-9+&\-\s]{2,48})",
+        r"\b((?:Sunscreen|Serum|Deodorant|Parfum|Toner|Moisturizer|Face Wash|Sabun)\s+[A-Z][A-Za-z0-9+\-\s]{1,28})",
+        r"\b([A-Z][A-Za-z0-9]+\s+x\s+[A-Z][A-Za-z0-9+\-\s]{1,24})",
+    ):
+        for match in re.finditer(pat, corpus, flags=re.I):
+            for chunk in re.split(r"[\n|(/]", match.group(1)):
+                _add_term(chunk)
+
+    for h in hashtags:
+        raw = h.lstrip("#")
+        if len(raw) >= 4:
+            _add_term(raw)
+
+    badges: list[str] = []
+    seen_badge: set[str] = set()
+
+    def _add_badge(badge: str) -> None:
+        txt = re.sub(r"\s+", " ", badge.strip(" .,:;")).upper()
+        if 3 <= len(txt) <= 26 and txt.lower() not in seen_badge:
+            seen_badge.add(txt.lower())
+            badges.append(txt)
+
+    spf_m = re.search(r"\bSPF\s*(\d+)(?:\s*PA\s*(\+{1,4}|(?:plus(?:\s+plus)*)))?", corpus, re.I)
+    if spf_m:
+        num = spf_m.group(1)
+        pa_raw = (spf_m.group(2) or "").strip().lower()
+        if pa_raw:
+            cnt = pa_raw.count("+") if "+" in pa_raw else len(re.findall(r"plus", pa_raw))
+            _add_badge(f"SPF {num} PA{'+' * max(1, min(4, cnt))}")
+        else:
+            _add_badge(f"SPF {num}")
+
+    claim_patterns = [
+        (r"\b(?:no|tanpa|bebas)\s+white\s*cast\b", "No White Cast"),
+        (r"\bring(?:an|kas)\b.*\bmoisturi[sz]er\b|\bmoisturi[sz]er\b", "Ringan + Moisturizer"),
+        (r"\bring(?:an)\b|\bgak\s+lengket\b|\btidak\s+lengket\b|\bcepat\s+meresap\b", "Ringan & Cepat Meresap"),
+        (r"\btahan\s+air\b|\bwater\s*proof\b|\bwater\s*resistant\b", "Waterproof"),
+        (r"\banti\s*(?:bau|keringat)\b|\b48\s*(?:jam|h)\b", "Anti Bau Tahan Lama"),
+        (r"\bminimarket\b|\bindomaret\b|\balfamart\b", "Tersedia di Minimarket"),
+        (r"\b(\d{1,3}%\s*[A-Za-z]+)\b", None),
+    ]
+    for pat, label in claim_patterns:
+        m = re.search(pat, corpus, re.I)
+        if m:
+            val = label if label is not None else m.group(1)
+            _add_badge(val)
+            _add_term(val)
+        if len(badges) >= 3:
+            break
+
+    return glossary[:16], badges[:3]
 
 
 def parse_campaign_rules(
@@ -167,6 +246,8 @@ def parse_campaign_rules(
         "Aturan:\n"
         "- Ambil semua hashtag wajib (#...) dan mention wajib (@...). Jangan masukkan #clip/#thread/#both.\n"
         "- Ambil kata terlarang jika disebutkan.\n"
+        "- Isi `brand_glossary` berisi 4-12 nama brand, nama produk, klaim/SPF, dan CTA lokasi/toko persis sesuai brief.\n"
+        "- Isi `product_spec_badges` berisi 2-3 poin fitur singkat max 3 kata (mis. 'SPF 30 PA+++', 'NO WHITE CAST').\n"
         "- Pilih watermark_filename dari daftar logo jika tersedia.\n"
         "- Pilih preferred_lut paling cocok dengan nuansa campaign.\n\n"
         f"TEKS BRIEF:\n{corpus[:18000]}"
@@ -195,6 +276,11 @@ def parse_campaign_rules(
     for m in fallback.required_mentions:
         if m.lower() not in {x.lower() for x in parsed.required_mentions}:
             parsed.required_mentions.append(m)
+    for g in fallback.brand_glossary:
+        if g.lower() not in {x.lower() for x in parsed.brand_glossary}:
+            parsed.brand_glossary.append(g)
+    if not parsed.product_spec_badges:
+        parsed.product_spec_badges = fallback.product_spec_badges
     for bad in fallback.forbidden_words:
         if bad.lower() not in {x.lower() for x in parsed.forbidden_words}:
             parsed.forbidden_words.append(bad)

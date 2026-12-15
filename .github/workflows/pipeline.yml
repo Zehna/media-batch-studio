@@ -145,9 +145,10 @@ jobs:
             python -m playwright install chromium
           fi
 
-      - name: Pre-warm Faster-Whisper Cache
+      - name: Pre-warm Faster-Whisper & RapidOCR Cache
         run: |
           python -c "from faster_whisper import WhisperModel; WhisperModel('tiny', device='cpu', compute_type='int8'); WhisperModel('small', device='cpu', compute_type='int8')"
+          python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Run Serverless Auto-Clipper & Publisher
         env:

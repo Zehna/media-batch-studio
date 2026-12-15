@@ -7,8 +7,10 @@ google-genai>=1.0.0
 pydantic>=2.6.0
 requests>=2.31.0
 
-# Transcription & Pro Video/Audio Editing (CPU-Optimized, No PyTorch Bloat)
+# Transcription, CPU OCR Triage & Pro Video/Audio Editing (No PyTorch/PaddlePaddle Bloat)
 faster-whisper>=1.0.0
+rapidocr>=3.0.0
+onnxruntime>=1.16.0
 auto-editor>=24.0.0
 scenedetect>=0.6.4
 opencv-python-headless>=4.9.0

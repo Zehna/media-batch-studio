@@ -1,6 +1,7 @@
 """Layer 2: Whisper Word-Timestamp Transcription & AI Video Director (DirectorCueSheet)."""
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
@@ -154,21 +155,48 @@ def _select_scout_windows_from_rms(
     ]
 
 
+def _extract_clean_vocal_wav(
+    media_path: Path,
+    out_wav: Path,
+    start_sec: float | None = None,
+    dur_sec: float | None = None,
+    preprocess_vocals: bool = True,
+) -> bool:
+    """Extract 16kHz mono WAV optionally filtered with FFmpeg vocal bandpass (removes loud UGC BGM)."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if start_sec is not None:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    if dur_sec is not None:
+        cmd.extend(["-t", f"{dur_sec:.3f}"])
+    cmd.extend(["-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000"])
+    if preprocess_vocals:
+        cmd.extend(["-af", "highpass=f=180,lowpass=f=3800,afftdn=nf=-25"])
+    cmd.append(str(out_wav))
+    res = subprocess.run(cmd, capture_output=True, timeout=90)
+    if res.returncode != 0 and preprocess_vocals:
+        fallback_cmd = [x for x in cmd if x not in {"-af", "highpass=f=180,lowpass=f=3800,afftdn=nf=-25"}]
+        res = subprocess.run(fallback_cmd, capture_output=True, timeout=90)
+    return res.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 1000
+
+
 def _run_whisper_pass(
     model,
     audio_file: Path,
     language: str | None,
     beam_size: int,
     offset_sec: float = 0.0,
+    initial_prompt: str = "",
 ) -> list[WordToken]:
-    segments, _ = model.transcribe(
-        str(audio_file),
-        language=language,
-        beam_size=beam_size,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 350},
-    )
+    kwargs: dict = {
+        "language": language,
+        "beam_size": beam_size,
+        "word_timestamps": True,
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 350},
+    }
+    if initial_prompt.strip():
+        kwargs["initial_prompt"] = initial_prompt.strip()[:450]
+    segments, _ = model.transcribe(str(audio_file), **kwargs)
     tokens: list[WordToken] = []
     for seg in segments:
         if not seg.words:
@@ -197,11 +225,13 @@ def transcribe_words(
     language: str | None = None,
     total_duration: float | None = None,
     workdir: Path | None = None,
+    initial_prompt: str = "",
+    preprocess_vocals: bool = True,
 ) -> list[WordToken]:
     """
-    Run faster-whisper with word timestamps on CPU (int8).
-    For long VODs (> 4 min, e.g. 5h livestreams), scout up to 6 active 60s windows using
-    fast `tiny` int8 instead of blocking 45+ minutes on the entire raw file.
+    Run faster-whisper with word timestamps on CPU (int8) with vocal bandpass isolation
+    and optional glossary `initial_prompt`.
+    For long VODs (> 4 min), scouts up to 6 active 60s windows using fast `tiny` int8.
     """
     dur = float(total_duration or 0.0)
     if dur <= 0.0:
@@ -227,32 +257,22 @@ def transcribe_words(
         with tempfile.TemporaryDirectory(dir=str(workdir) if workdir else None) as tmp_dir:
             for idx, (w_start, w_dur) in enumerate(windows):
                 slice_wav = Path(tmp_dir) / f"scout_{idx}.wav"
-                res = subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-ss",
-                        f"{w_start:.3f}",
-                        "-t",
-                        f"{w_dur:.3f}",
-                        "-i",
-                        str(media_path),
-                        "-vn",
-                        "-ac",
-                        "1",
-                        "-ar",
-                        "16000",
-                        str(slice_wav),
-                    ],
-                    capture_output=True,
-                    timeout=90,
-                )
-                if res.returncode == 0 and slice_wav.exists() and slice_wav.stat().st_size > 1000:
+                if _extract_clean_vocal_wav(
+                    media_path,
+                    slice_wav,
+                    start_sec=w_start,
+                    dur_sec=w_dur,
+                    preprocess_vocals=preprocess_vocals,
+                ):
                     tokens.extend(
-                        _run_whisper_pass(model, slice_wav, language, beam_size=1, offset_sec=w_start)
+                        _run_whisper_pass(
+                            model,
+                            slice_wav,
+                            language,
+                            beam_size=1,
+                            offset_sec=w_start,
+                            initial_prompt=initial_prompt,
+                        )
                     )
                     slice_wav.unlink(missing_ok=True)
         logger.info("Transcribed %d scout word tokens across %d windows", len(tokens), len(windows))
@@ -260,7 +280,21 @@ def transcribe_words(
 
     size = model_size or os.getenv("WHISPER_MODEL", "small")
     model = _get_whisper_model(size, ctype)
-    tokens = _run_whisper_pass(model, media_path, language, beam_size=5, offset_sec=0.0)
+    with tempfile.TemporaryDirectory(dir=str(workdir) if workdir else None) as tmp_dir:
+        clean_wav = Path(tmp_dir) / "vocal_clean.wav"
+        src_for_stt = (
+            clean_wav
+            if _extract_clean_vocal_wav(media_path, clean_wav, preprocess_vocals=preprocess_vocals)
+            else media_path
+        )
+        tokens = _run_whisper_pass(
+            model,
+            src_for_stt,
+            language,
+            beam_size=5,
+            offset_sec=0.0,
+            initial_prompt=initial_prompt,
+        )
     logger.info("Transcribed %d word tokens", len(tokens))
     return tokens
 
@@ -340,6 +374,201 @@ def _build_default_caption(summary_line: str, rules: CampaignRules) -> str:
     return text.strip()
 
 
+class _GlossaryCorrection(BaseModel):
+    wrong: str
+    correct: str
+
+
+class _ProofreadOutput(BaseModel):
+    corrections: list[_GlossaryCorrection] = Field(default_factory=list)
+    hook_headline: str = ""
+    spec_badges: list[str] = Field(default_factory=list)
+
+
+def _phonetic_skeleton(text: str) -> str:
+    """Compact consonant/phonetic skeleton for Indonesian/English ASR fuzzy brand matching."""
+    s = re.sub(r"[^a-z0-9]", "", text.lower())
+    s = re.sub(r"(.)\1+", r"\1", s)
+    s = s.replace("c", "k").replace("q", "k").replace("ph", "f").replace("v", "f")
+    if len(s) <= 4:
+        return s
+    return s[0] + re.sub(r"[aeiouh]", "", s[1:])
+
+
+def _deterministic_glossary_repair(words: list[WordToken], glossary: list[str]) -> list[WordToken]:
+    """
+    Deterministic phonetics + fuzzy span repair against `brand_glossary`:
+    fixes noisy ASR hallucinations even when tokens merge/split (e.g. 'Ssanskrim Kebiru' -> 'Sunscreen Kahf Biru').
+    """
+    if not words:
+        return words
+
+    repaired = [w.model_copy() for w in words]
+    if glossary:
+        multi_terms = sorted(
+            {re.sub(r"\s+", " ", g.strip()) for g in glossary if len(g.strip()) >= 3},
+            key=lambda x: (-len(x.split()), -len(x)),
+        )
+        i = 0
+        while i < len(repaired):
+            replaced_span = False
+            for term in multi_terms:
+                target_parts = term.split()
+                n_toks = len(target_parts)
+                if n_toks == 0:
+                    continue
+                span_sizes = [n_toks]
+                if n_toks >= 2:
+                    span_sizes.extend([n_toks - 1, n_toks + 1])
+                for span_sz in span_sizes:
+                    if span_sz <= 0 or i + span_sz > len(repaired):
+                        continue
+                    span_raw = " ".join(re.sub(r"[^\w\s+]", "", repaired[i + k].word) for k in range(span_sz))
+                    span_clean = re.sub(r"(.)\1{2,}", r"\1\1", span_raw).strip()
+                    if not span_clean or len(span_clean) < 4:
+                        continue
+                    if span_clean.lower() == term.lower():
+                        break
+                    direct_ratio = difflib.SequenceMatcher(None, span_clean.lower(), term.lower()).ratio()
+                    skel_a, skel_b = _phonetic_skeleton(span_clean), _phonetic_skeleton(term)
+                    skel_ratio = (
+                        difflib.SequenceMatcher(None, skel_a, skel_b).ratio()
+                        if len(term) >= 8 and len(skel_a) >= 4 and len(skel_b) >= 4
+                        else 0.0
+                    )
+                    if direct_ratio >= 0.72 or (skel_ratio >= 0.75 and skel_a[:1] == skel_b[:1]):
+                        last_punct_m = re.search(r"[.,!?]+$", repaired[i + span_sz - 1].word)
+                        end_punct = last_punct_m.group(0) if last_punct_m else ""
+                        if span_sz == n_toks:
+                            for k, part in enumerate(target_parts):
+                                punct = ""
+                                m_p = re.search(r"[.,!?]+$", repaired[i + k].word)
+                                if m_p:
+                                    punct = m_p.group(0)
+                                repaired[i + k] = repaired[i + k].model_copy(update={"word": part + punct})
+                        else:
+                            t0 = repaired[i].start
+                            t1 = max(t0 + 0.1 * n_toks, repaired[i + span_sz - 1].end)
+                            step = (t1 - t0) / n_toks
+                            avg_prob = sum(repaired[i + k].probability for k in range(span_sz)) / span_sz
+                            merged_toks = [
+                                WordToken(
+                                    word=part + (end_punct if k == n_toks - 1 else ""),
+                                    start=round(t0 + k * step, 3),
+                                    end=round(t0 + (k + 1) * step, 3),
+                                    probability=avg_prob,
+                                )
+                                for k, part in enumerate(target_parts)
+                            ]
+                            repaired[i : i + span_sz] = merged_toks
+                        i += n_toks
+                        replaced_span = True
+                        break
+                if replaced_span:
+                    break
+            if not replaced_span:
+                i += 1
+    return repaired
+
+
+def _build_editorial_hook_fallback(rules: CampaignRules, words: list[WordToken]) -> str:
+    """
+    Gate 2 Golden Rule: NEVER slice first 6 raw STT tokens into Hook Banner.
+    Compose a complete 5-7 word editorial hook grounded in Brief summary & glossary.
+    """
+    summary = (rules.campaign_summary or "").strip()
+    cleaned_summary = re.sub(r"https?://\S+|[@#]\S+", " ", summary)
+    cleaned_summary = re.sub(r"\[(?:TELEGRAM BRIEF|FILE:[^\]]+)\]", " ", cleaned_summary)
+    cleaned_summary = re.sub(r"\b(?:durasi|wajib|dilarang|forbidden|minimal|maksimal)\b[^.\n]*", " ", cleaned_summary, flags=re.I)
+    cleaned_summary = re.sub(r"\s+", " ", cleaned_summary).strip(" .,:;-")
+
+    if rules.brand_glossary:
+        main_brand = next((g for g in rules.brand_glossary if len(g.split()) >= 2), rules.brand_glossary[0])
+        if rules.product_spec_badges:
+            hook = f"{main_brand}: {rules.product_spec_badges[0]}?"
+            hook_words = hook.split()[:7]
+            if 3 <= len(hook_words) <= 7:
+                return " ".join(hook_words).upper()[:48]
+
+    if cleaned_summary:
+        # Take complete leading clause <= 6 words
+        first_clause = re.split(r"[.!?\n]", cleaned_summary)[0].strip()
+        cand_words = first_clause.split()[:6]
+        if len(cand_words) >= 3:
+            return " ".join(cand_words).upper()[:48]
+
+    # Grounded editorial fallback avoiding clipped mid-clause STT slices
+    kws = _extract_top_keywords(words, limit=3)
+    if kws:
+        return f"FAKTA PENTING SEPUTAR {' '.join(kws[:2]).upper()}"[:48]
+    return "POIN PENTING YANG WAJIB KAMU TAHU"
+
+
+def proofread_transcript_and_hook(
+    words: list[WordToken],
+    rules: CampaignRules,
+) -> tuple[list[WordToken], str, list[str]]:
+    """
+    Gate 2 Gemini Transcript Proofreader & Hook Rewriter:
+    1) Repairs brand/product STT hallucinations against `rules.brand_glossary`.
+    2) Generates 1 complete editorial Hook Headline (max 5-7 words) from Brief + clean transcript.
+    3) Consolidates 2-3 concise `product_spec_badges`.
+    """
+    repaired = _deterministic_glossary_repair(words, rules.brand_glossary)
+    fallback_hook = _build_editorial_hook_fallback(rules, repaired)
+    fallback_badges = list(rules.product_spec_badges[:3])
+
+    raw_text = " ".join(w.word for w in repaired[:80])
+    if raw_text or rules.campaign_summary:
+        prompt = (
+            "ROLE: VideoLingo Proofreader & Creative Hook Copywriter.\n"
+            f"BRAND GLOSSARY WAJIB (ejaan persis): {rules.brand_glossary}\n"
+            f"SPEC BADGES BRIEF: {rules.product_spec_badges}\n"
+            f"RINGKASAN BRIEF: {rules.campaign_summary[:600]}\n"
+            f"TRANSKRIP STT MENTAH:\n{raw_text[:1500]}\n\n"
+            "TUGAS:\n"
+            "1. Di `corrections`, daftarkan kata/frasa typo di transkrip STT yang salah dengar terhadap Brand Glossary "
+            "(mis. 'Ssanskrim Kebiru' -> 'Sunscreen Kahf Biru', 'Cerimini Market' -> 'Minimarket').\n"
+            "2. Tulis ulang `hook_headline`: SATU kalimat Hook Editorial utuh berbahasa Indonesia (MAKSIMAL 5-7 kata, "
+            "tajam, menghentikan scroll, ejaan brand 100% akurat sesuai Glossary; JANGAN potong mentah kata STT).\n"
+            "3. Isi `spec_badges`: 2-3 klaim produk singkat (2-4 kata per item, mis. ['SPF 30 PA+++', 'No White Cast', 'Ringan + Moisturizer'])."
+        )
+        res = generate_structured_with_cascade(
+            prompt=prompt,
+            schema_cls=_ProofreadOutput,
+            system_prompt="Return strictly valid JSON proofreading & editorial hook output.",
+            temperature=0.15,
+        )
+        if res is not None:
+            if res.corrections:
+                joined = " ".join(w.word for w in repaired)
+                for corr in res.corrections:
+                    if corr.wrong.strip() and corr.correct.strip():
+                        joined = re.sub(re.escape(corr.wrong.strip()), corr.correct.strip(), joined, flags=re.I)
+                new_tokens = joined.split()
+                if len(new_tokens) == len(repaired):
+                    repaired = [tok.model_copy(update={"word": nw}) for tok, nw in zip(repaired, new_tokens)]
+                else:
+                    # Apply safe single-word mapping when token counts differ
+                    mapping = {
+                        c.wrong.strip().lower(): c.correct.strip()
+                        for c in res.corrections
+                        if len(c.wrong.split()) == 1 and len(c.correct.split()) == 1
+                    }
+                    repaired = [
+                        tok.model_copy(update={"word": mapping.get(tok.word.lower().strip(".,!?"), tok.word)})
+                        for tok in repaired
+                    ]
+            hook_cand = re.sub(r"\s+", " ", (res.hook_headline or "").strip())
+            if 3 <= len(hook_cand.split()) <= 8:
+                fallback_hook = hook_cand.upper()[:52]
+            clean_badges = [b.strip().upper()[:26] for b in res.spec_badges if b.strip()]
+            if clean_badges:
+                fallback_badges = clean_badges[:3]
+
+    return repaired, fallback_hook, fallback_badges
+
+
 def _extract_spec_callout(corpus: str) -> str | None:
     spf_pa = re.search(r"\bSPF\s*(\d+)(?:\s*PA\s*(\+{1,4}|(?:plus(?:\s+plus)*)))?", corpus, re.I)
     if spf_pa:
@@ -416,28 +645,27 @@ def _heuristic_director(
     dur = max(3.0, end_sec - start_sec)
 
     sub_words = [w for w in words if start_sec <= w.start <= end_sec]
-    keywords = _extract_top_keywords(sub_words) or ["penting", "fakta", "tips"]
+    repaired_sub, editorial_hook, spec_badges = proofread_transcript_and_hook(sub_words, rules)
+    keywords = _extract_top_keywords(repaired_sub) or ["penting", "fakta", "tips"]
 
-    corpus = f"{rules.campaign_summary} {' '.join(w.word for w in sub_words[:40])}"
+    corpus = f"{rules.campaign_summary} {' '.join(w.word for w in repaired_sub[:40])}"
     arch_name, pal_name, font_name = select_archetype_from_context(corpus)
     profile = ARCHETYPES[arch_name]
     pal = PALETTES[pal_name]
 
-    hook_words = [re.sub(r"[^\w\s]", "", w.word) for w in sub_words[:6] if w.word.strip()]
-    hook_banner = " ".join(hook_words).upper() if hook_words else "YANG JARANG ORANG SADARI"
-    hook_banner = hook_banner[:44]
+    hook_banner = editorial_hook[:52]
 
     zoom_cues = [
         ZoomCue(
-            time=round(start_sec + dur * 0.32, 2),
-            scale=profile.zoom_scale,
-            duration=2.2,
-            reason="setup_emphasis",
+            time=round(start_sec + dur * 0.45, 2),
+            scale=min(1.05, profile.zoom_scale),
+            duration=2.0,
+            reason="product_moment_emphasis",
         ),
         ZoomCue(
-            time=round(start_sec + dur * 0.68, 2),
-            scale=min(1.09, round(profile.zoom_scale + 0.01, 2)),
-            duration=2.4,
+            time=round(start_sec + dur * 0.72, 2),
+            scale=min(1.06, round(profile.zoom_scale, 2)),
+            duration=2.2,
             reason="punchline_emphasis",
         ),
     ]
@@ -459,10 +687,14 @@ def _heuristic_director(
     if broll_cues:
         sfx_cues.append(SfxCue(time=broll_cues[0].time, type="whoosh_soft", gain_db=sfx_gain))
 
-    spec_badge = _extract_spec_callout(corpus) if profile.use_spec_badge else None
+    if not spec_badges:
+        single_spec = _extract_spec_callout(corpus)
+        if single_spec:
+            spec_badges = [single_spec]
+    spec_badge = spec_badges[0] if spec_badges else None
     lower_third = (rules.required_mentions[0] if rules.required_mentions else "Editorial Note") if profile.use_lower_third else None
 
-    summary_line = " ".join(w.word for w in sub_words[:18]) if sub_words else rules.campaign_summary
+    summary_line = " ".join(w.word for w in repaired_sub[:18]) if repaired_sub else rules.campaign_summary
     caption_draft = _build_default_caption(summary_line or hook_banner, rules)
 
     return DirectorCueSheet(
@@ -475,6 +707,7 @@ def _heuristic_director(
         hook_banner_text=hook_banner,
         spec_badge_text=spec_badge,
         spec_badge_time=round(start_sec + min(3.6, dur * 0.48), 2),
+        product_spec_badges=spec_badges[:3],
         lower_third_text=lower_third,
         color_lut=pal.lut_file if rules.preferred_lut == "slay-05-portrait.cube" else rules.preferred_lut,
         grain_strength=profile.grain_strength,
@@ -682,7 +915,9 @@ def direct_multi_clips(
             archetype=arch_name,
             palette_name=prof.default_palette,
             font_pairing=prof.default_font_pairing,
-            hook_banner_text=(item.hook_text.upper()[:44] if job.auto_hook else ""),
+            hook_banner_text=(item.hook_text.upper()[:52] if job.auto_hook else ""),
+            spec_badge_text=(rules.product_spec_badges[0] if rules.product_spec_badges else None),
+            product_spec_badges=rules.product_spec_badges[:3],
             color_lut=pal.lut_file,
             grain_strength=prof.grain_strength,
             framing_mode=job.framing,
@@ -726,9 +961,9 @@ def direct_multi_clips(
             prof = get_archetype(arch_name)
             pal = get_palette(prof.default_palette)
             sub_words = [w for w in words if s <= w.start <= e]
-            kws = _extract_top_keywords(sub_words) or ["sorotan", "tips"]
-            hook_words = [re.sub(r"[^\w\s]", "", w.word) for w in sub_words[:6] if w.word.strip()]
-            hook_txt = (" ".join(hook_words).upper()[:44] or f"MOMEN MENARIK #{idx + 1}") if job.auto_hook else ""
+            repaired_sub = _deterministic_glossary_repair(sub_words, rules.brand_glossary)
+            kws = _extract_top_keywords(repaired_sub) or ["sorotan", "tips"]
+            hook_txt = _build_editorial_hook_fallback(rules, repaired_sub) if job.auto_hook else ""
             chosen_sheets.append(
                 DirectorCueSheet(
                     clip_id=f"clip_{idx + 1:02d}",
@@ -742,6 +977,8 @@ def direct_multi_clips(
                     palette_name=prof.default_palette,
                     font_pairing=prof.default_font_pairing,
                     hook_banner_text=hook_txt,
+                    spec_badge_text=(rules.product_spec_badges[0] if rules.product_spec_badges else None),
+                    product_spec_badges=rules.product_spec_badges[:3],
                     color_lut=pal.lut_file,
                     grain_strength=prof.grain_strength,
                     framing_mode=job.framing,

@@ -132,6 +132,7 @@ jobs:
         run: |
           pip install --quiet -r requirements.txt
           pip install --quiet --no-deps scenedetect
+          python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Prepare YouTube Cookies
         env:
@@ -242,6 +243,7 @@ jobs:
           echo "/tmp/studio_bin" >> "$GITHUB_PATH"
           pip install --quiet -r requirements.txt
           pip install --quiet --no-deps scenedetect
+          python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Ensure Chromium for HyperFrames Engine
         if: inputs.render_engine == 'hyperframes' || (inputs.render_engine == 'auto' && (inputs.pipeline_mode == 'campaign' || inputs.export_editable == true))

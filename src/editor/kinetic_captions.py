@@ -8,11 +8,11 @@ from src.models import WordToken
 from src.style_presets import SAFE_ZONE_2026
 
 # Universal 2026 Cross-Platform Safe Zone (TikTok + IG/FB Reels + YT Shorts on 1080x1920):
-# x = [65..900] (width 835px), y = [260..1260], subtitle band y = 1080..1240 -> MarginV = 680.
+# x = [120..780] (clears 120px left & TikTok 780..960 right rail), y = [1120..1240] -> MarginV = 680.
 SAFE_PLAYRES_X = 1080
 SAFE_PLAYRES_Y = 1920
-SAFE_MARGIN_L = int(SAFE_ZONE_2026["x_min"])  # 65
-SAFE_MARGIN_R = SAFE_PLAYRES_X - int(SAFE_ZONE_2026["x_max"])  # 180
+SAFE_MARGIN_L = int(SAFE_ZONE_2026.get("subtitle_x_min", 120))  # 120
+SAFE_MARGIN_R = SAFE_PLAYRES_X - int(SAFE_ZONE_2026.get("subtitle_x_max", 780))  # 300
 SAFE_MARGIN_V = SAFE_PLAYRES_Y - int(SAFE_ZONE_2026["subtitle_y_max"])  # 680
 
 
@@ -110,7 +110,11 @@ def generate_kinetic_ass(
     - Locked strictly inside 2026 Universal Safe Zone (x=65..900, y=1080..1240 -> MarginV=680)
     """
     output_ass.parent.mkdir(parents=True, exist_ok=True)
-    accent_ass = hex_to_ass_bgr(accent_hex)
+    # Guard against low-contrast dark blue highlights on daylight footage -> upgrade to Amber Gold
+    safe_accent = accent_hex.strip() or "#F59E0B"
+    if safe_accent.upper() in {"#2563EB", "#1D4ED8", "#1E3A8A", "#1E293B", "#0F172A"}:
+        safe_accent = "#F59E0B"
+    accent_ass = hex_to_ass_bgr(safe_accent)
     keyword_set = {
         re.sub(r"[^a-z0-9]", "", k.lower()) for k in (keywords_highlight or []) if k.strip()
     }
@@ -128,7 +132,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Clean,{font_name},{font_size},&H00FFFFFF,{accent_ass},&H000F172A,&H66000000,-1,0,0,0,100,100,0,0,1,3,1,{alignment},{SAFE_MARGIN_L},{SAFE_MARGIN_R},{margin_v},1
+Style: Clean,{font_name},{font_size},&H00FFFFFF,{accent_ass},&H00120A07,&H80070A12,-1,0,0,0,100,100,0,0,1,3.5,2,{alignment},{SAFE_MARGIN_L},{SAFE_MARGIN_R},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

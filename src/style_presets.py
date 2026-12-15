@@ -35,12 +35,20 @@ FontPairingName = Literal[
 
 # Universal 2026 Cross-Platform Safe Zone (TikTok + IG/FB Reels + YT Shorts on 1080x1920)
 SAFE_ZONE_2026 = {
-    "x_min": 65,
-    "x_max": 900,   # width = 835px (clears IG right rail 180px)
-    "y_min": 260,   # clears IG top 250px
-    "y_max": 1260,  # clears IG bottom 660px & TikTok bottom 484px
-    "hook_y": 280,
-    "subtitle_y_max": 1240,  # MarginV = 680 on PlayResY=1920 -> Y=1080..1240
+    "x_min": 120,            # 120px left safe margin
+    "x_max": 888,            # 192px right safe margin (1080 - 192)
+    "y_min": 288,            # 288px top safe margin
+    "y_max": 1248,           # 672px bottom safe margin (1920 - 672)
+    "hook_y": 294,           # Hook Editorial: y=290..470px, x=120..900px
+    "hook_x_max": 900,
+    "spec_x_min": 120,       # Staggered Spec Callouts: x=120..720px, y=860..1100px
+    "spec_x_max": 720,
+    "spec_y_min": 860,
+    "spec_y_max": 1100,
+    "subtitle_x_min": 120,   # Subtitle Tipe A only: x=120..780px (clears TikTok right rail 780..960), y=1120..1240px
+    "subtitle_x_max": 780,
+    "subtitle_y_min": 1120,
+    "subtitle_y_max": 1240,  # MarginV = 680 on PlayResY=1920
     "eyeline_cy": 0.35,      # Y ~ 672px (inside 580..680px 1/3 rule)
     "progress_bar_y": 0,     # flush top edge 5px
     "progress_bar_h": 5,

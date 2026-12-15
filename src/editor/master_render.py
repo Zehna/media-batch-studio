@@ -55,17 +55,18 @@ def render_hook_banner_png(
     text: str,
     out_png: Path,
     font_path: Path,
-    dominant_hex: str = "#0F172A",
+    dominant_hex: str = "#070A12",
     text_hex: str = "#FFFFFF",
-    max_width: int = 820,
+    accent_hex: str = "#F59E0B",
+    max_width: int = 780,
 ) -> Path:
     """
-    Render Frosted Hook Pill PNG (0-3s):
-    - border-radius: 14px, dark frosted #0F172A @ 85% opacity, crisp 1px rgba(255,255,255,0.18) border
-    - 58px Bold display typography, line-height 1.15, WCAG > 12:1 contrast
+    Render Editorial Frosted Glass Hook Pill PNG (0-2.5s, Safe Zone 2026 x=120..900, y=290..470):
+    - Frosted glass dark background rgba(7,10,18,0.74), 1px rgba(255,255,255,0.20) border
+    - Subtle top Amber Gold accent bar (#F59E0B) + balanced 5-7 word bold display type
     """
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    font_size = 56
+    font_size = 52
     font = (
         ImageFont.truetype(str(font_path), font_size)
         if font_path.exists()
@@ -74,7 +75,7 @@ def render_hook_banner_png(
     dummy = Image.new("RGBA", (max_width, 400), (0, 0, 0, 0))
     draw = ImageDraw.Draw(dummy)
 
-    pad_x, pad_y = 36, 20
+    pad_x, pad_y = 34, 20
     lines = _balanced_wrap(text.strip(), font, max_width - pad_x * 2, draw)
 
     line_heights: list[int] = []
@@ -84,23 +85,27 @@ def render_hook_banner_png(
         max_line_w = max(max_line_w, bb[2] - bb[0])
         line_heights.append(bb[3] - bb[1])
 
-    gap = max(8, int(font_size * 0.15))
+    gap = max(8, int(font_size * 0.16))
     card_w = min(max_width, max_line_w + pad_x * 2)
-    card_h = sum(line_heights) + gap * max(0, len(lines) - 1) + pad_y * 2
+    card_h = min(176, sum(line_heights) + gap * max(0, len(lines) - 1) + pad_y * 2)
 
     img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    bg_rgba = _hex_to_rgba(dominant_hex, 217)  # 85% opacity
+    bg_rgba = _hex_to_rgba("#070A12", 189)  # frosted glass rgba(7,10,18,0.74)
     d.rounded_rectangle(
         [0, 0, card_w - 1, card_h - 1],
-        radius=14,
+        radius=16,
         fill=bg_rgba,
-        outline=(255, 255, 255, 46),  # rgba(255,255,255,0.18)
-        width=2,
+        outline=(255, 255, 255, 51),  # 1px rgba(255,255,255,0.20)
+        width=1,
     )
+    # Subtle 3px editorial accent hairline centered at top edge
+    bar_w = min(72, card_w // 4)
+    bx0 = (card_w - bar_w) // 2
+    d.rounded_rectangle([bx0, 1, bx0 + bar_w, 4], radius=2, fill=_hex_to_rgba(accent_hex, 235))
 
     text_rgba = _hex_to_rgba(text_hex, 255)
-    y_cur = pad_y
+    y_cur = pad_y + 2
     for idx, ln in enumerate(lines):
         bb = d.textbbox((0, 0), ln, font=font)
         tw = bb[2] - bb[0]
@@ -116,33 +121,33 @@ def render_spec_badge_png(
     text: str,
     out_png: Path,
     font_path: Path,
-    dominant_hex: str = "#0F172A",
-    accent_hex: str = "#38BDF8",
+    dominant_hex: str = "#070A12",
+    accent_hex: str = "#F59E0B",
 ) -> Path:
-    """Render clean 28-30px Product Spec Badge with thin accent dot + tracked micro-label."""
+    """Render Safe Zone 2026 Product Spec Callout pill constrained to max_w=600px (x=120..720)."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     font = (
-        ImageFont.truetype(str(font_path), 28)
+        ImageFont.truetype(str(font_path), 26)
         if font_path.exists()
         else ImageFont.load_default()
     )
-    label = " ".join(text.strip().upper().split()[:5])
-    dummy = Image.new("RGBA", (800, 120), (0, 0, 0, 0))
+    label = " ".join(text.strip().upper().split()[:4])[:28]
+    dummy = Image.new("RGBA", (620, 110), (0, 0, 0, 0))
     draw = ImageDraw.Draw(dummy)
     bb = draw.textbbox((0, 0), label, font=font)
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
 
-    pad_x, pad_y, dot_r = 24, 14, 7
-    card_w = min(780, tw + pad_x * 2 + dot_r * 2 + 16)
-    card_h = th + pad_y * 2
+    pad_x, pad_y, dot_r = 22, 13, 6
+    card_w = min(600, tw + pad_x * 2 + dot_r * 2 + 16)
+    card_h = min(66, th + pad_y * 2)
 
     img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle(
         [0, 0, card_w - 1, card_h - 1],
         radius=12,
-        fill=_hex_to_rgba(dominant_hex, 215),
-        outline=(255, 255, 255, 48),
+        fill=_hex_to_rgba("#070A12", 192),  # frosted rgba(7,10,18,0.75)
+        outline=(255, 255, 255, 51),
         width=1,
     )
     dot_cx, dot_cy = pad_x + dot_r, card_h // 2
@@ -150,7 +155,7 @@ def render_spec_badge_png(
         [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
         fill=_hex_to_rgba(accent_hex, 255),
     )
-    d.text((dot_cx + dot_r + 14, pad_y - bb[1]), label, font=font, fill=(255, 255, 255, 255))
+    d.text((dot_cx + dot_r + 12, pad_y - bb[1]), label, font=font, fill=(255, 255, 255, 255))
     img.save(out_png, "PNG")
     return out_png
 
@@ -321,6 +326,7 @@ def master_render_clip(
     archetype = ARCHETYPES[cue_sheet.archetype]
 
     active_accent = accent_hex.strip() or palette.accent_10
+    hook_accent = active_accent if active_accent.upper() not in {"#2563EB", "#1D4ED8", "#1E293B", "#0F172A"} else "#F59E0B"
     fonts_dir = assets_dir / "fonts"
     hook_font = fonts_dir / pairing.hook_ttf
     body_font = fonts_dir / pairing.body_ttf
@@ -335,25 +341,34 @@ def master_render_clip(
         hook_font,
         dominant_hex=palette.dominant_60,
         text_hex="#FFFFFF",
+        accent_hex=hook_accent,
     )
 
-    spec_png: Path | None = None
-    if cue_sheet.spec_badge_text and dur >= 4.2:
-        spec_png = render_spec_badge_png(
-            cue_sheet.spec_badge_text,
-            workdir / "spec_badge.png",
-            body_font,
-            dominant_hex=palette.dominant_60,
-            accent_hex=active_accent,
-        )
+    spec_badges_list = list(cue_sheet.product_spec_badges[:3])
+    if not spec_badges_list and cue_sheet.spec_badge_text:
+        spec_badges_list = [cue_sheet.spec_badge_text]
+
+    spec_pngs: list[Path] = []
+    if spec_badges_list and dur >= 4.0:
+        for b_i, b_txt in enumerate(spec_badges_list):
+            if b_txt.strip():
+                spec_pngs.append(
+                    render_spec_badge_png(
+                        b_txt,
+                        workdir / f"spec_badge_{b_i}.png",
+                        body_font,
+                        dominant_hex=palette.dominant_60,
+                        accent_hex=hook_accent,
+                    )
+                )
 
     lower_png: Path | None = None
-    if cue_sheet.lower_third_text and not spec_png and dur >= 4.2:
+    if cue_sheet.lower_third_text and not spec_pngs and dur >= 4.2:
         lower_png = render_lower_third_png(
             cue_sheet.lower_third_text,
             workdir / "lower_third.png",
             body_font,
-            accent_hex=active_accent,
+            accent_hex=hook_accent,
             dominant_hex=palette.dominant_60,
         )
 
@@ -368,13 +383,13 @@ def master_render_clip(
     idx = 1
 
     hook_idx = idx
-    cmd.extend(["-loop", "1", "-t", "3.2", "-i", str(hook_png)])
+    cmd.extend(["-loop", "1", "-t", "2.7", "-i", str(hook_png)])
     idx += 1
 
-    spec_idx: int | None = None
-    if spec_png is not None:
-        spec_idx = idx
-        cmd.extend(["-loop", "1", "-t", "2.2", "-i", str(spec_png)])
+    spec_indices: list[int] = []
+    for sp_p in spec_pngs:
+        spec_indices.append(idx)
+        cmd.extend(["-loop", "1", "-t", f"{max(2.0, dur):.2f}", "-i", str(sp_p)])
         idx += 1
 
     lower_idx: int | None = None
@@ -498,36 +513,45 @@ def master_render_clip(
             )
         cur_v = next_v
 
-    # Frosted Hook Pill (0.0s .. 3.0s) with 180ms masked slide-up inside Universal Safe Zone
-    hook_dur = min(3.0, dur)
+    # Frosted Hook Pill (0.0s .. 2.5s) with 180ms masked slide-up inside Safe Zone 2026 (x=120..900, y=294..470)
+    hook_dur = min(2.5, dur)
     hook_y = int(SAFE_ZONE_2026["hook_y"])
+    hook_x_max = int(SAFE_ZONE_2026.get("hook_x_max", 900))
+    hook_span_w = max(300, hook_x_max - x_min)
     v_filters.append(
         f"[{hook_idx}:v]format=rgba,"
         f"fade=t=in:st=0:d=0.18:alpha=1,"
         f"fade=t=out:st={max(0.2, hook_dur - 0.22):.3f}:d=0.22:alpha=1[hook_card];"
     )
     v_filters.append(
-        f"{cur_v}[hook_card]overlay=x='{x_min}+({safe_w}-overlay_w)/2':"
+        f"{cur_v}[hook_card]overlay=x='{x_min}+({hook_span_w}-overlay_w)/2':"
         f"y='{hook_y}+max(0,(1-min(t/0.18,1))*26)':"
         f"enable='between(t,0,{hook_dur:.3f})':eof_action=pass[v_hook];"
     )
     cur_v = "[v_hook]"
 
-    # Optional Product Spec Badge (1.8s after Hook Pill disappears -> never >2 elements at once)
-    if spec_idx is not None:
-        st = max(3.2, min(dur - 1.9, float(cue_sheet.spec_badge_time)))
-        sp_dur = min(1.9, dur - st)
-        if sp_dur >= 1.0:
+    # Staggered Product Spec Callouts (2-3 pills, 0.35s stagger in 2nd half, x=120..720, y=860..1100)
+    if spec_indices:
+        spec_x = int(SAFE_ZONE_2026.get("spec_x_min", 120))
+        spec_y0 = int(SAFE_ZONE_2026.get("spec_y_min", 860))
+        spec_base_st = max(2.8, min(dur - 2.0, dur * 0.45))
+        for b_i, sp_i in enumerate(spec_indices):
+            st = min(dur - 1.2, spec_base_st + b_i * 0.35)
+            en = min(dur - 0.25, st + max(2.2, dur * 0.38))
+            sp_dur = en - st
+            if sp_dur < 0.8:
+                continue
+            row_y = min(1034, spec_y0 + b_i * 72)
             v_filters.append(
-                f"[{spec_idx}:v]format=rgba,"
-                f"fade=t=in:st=0:d=0.15:alpha=1,"
+                f"[{sp_i}:v]format=rgba,"
+                f"fade=t=in:st=0:d=0.16:alpha=1,"
                 f"fade=t=out:st={max(0.2, sp_dur - 0.20):.3f}:d=0.20:alpha=1,"
-                f"setpts=PTS-STARTPTS+{st:.3f}/TB[spec_card];"
+                f"setpts=PTS-STARTPTS+{st:.3f}/TB[spec_card_{b_i}];"
             )
             v_filters.append(
-                f"{cur_v}[spec_card]overlay=x={x_min}:y=415:enable='between(t,{st:.3f},{st + sp_dur:.3f})':eof_action=pass[v_spec];"
+                f"{cur_v}[spec_card_{b_i}]overlay=x={spec_x}:y={row_y}:enable='between(t,{st:.3f},{en:.3f})':eof_action=pass[v_spec_{b_i}];"
             )
-            cur_v = "[v_spec]"
+            cur_v = f"[v_spec_{b_i}]"
 
     # Optional Documentary Subtle Lower-Third
     if lower_idx is not None:
@@ -561,8 +585,8 @@ def master_render_clip(
     v_filters.append(f"{cur_v}[pbar]overlay=x=0:y=0:eof_action=pass[v_bar];")
     cur_v = "[v_bar]"
 
-    # Burn Clean Editorial ASS Captions (skipped automatically if raw footage already has captions)
-    if ass_path and ass_path.exists():
+    # Burn Clean Editorial ASS Captions (Gate 1 HARD-SKIP if raw footage already has captions)
+    if ass_path and ass_path.exists() and cue_sheet.captions_rendered and not cue_sheet.has_burned_captions:
         ass_escaped = _escape_ffmpeg_filter_path(ass_path)
         fonts_escaped = _escape_ffmpeg_filter_path(fonts_dir)
         v_filters.append(

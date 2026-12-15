@@ -216,9 +216,14 @@ def test_kinetic_ass_safe_zones(tmp_path: Path) -> None:
     content = ass_single.read_text(encoding="utf-8")
     assert "PlayResX: 1080" in content
     assert "PlayResY: 1920" in content
-    assert ",65,180,680,1" in content
+    assert ",120,300,680,1" in content
     assert "Plus Jakarta Sans SemiBold,48," in content
     assert "&H00F8BD38" in content
+
+    # Verify weak dark-blue accent automatically upgrades to high-contrast Amber Gold (#F59E0B)
+    ass_amber = tmp_path / "amber.ass"
+    generate_kinetic_ass(words, ass_amber, keywords_highlight=["gagal"], accent_hex="#2563EB")
+    assert "&H000B9EF5" in ass_amber.read_text(encoding="utf-8")
 
     ass_split = tmp_path / "split.ass"
     generate_kinetic_ass(words, ass_split, split_screen=True)
@@ -888,5 +893,178 @@ def test_v35_quick_edit_typo_fixes_result_card_and_miniapp_tokens(monkeypatch) -
     monkeypatch.setenv("STUDIO_CONFIG_JSON", '{"mode":"multi_clip","clip_count":"3","preset":"documentary_calm"}')
     scfg = _load_studio_config()
     assert scfg["mode"] == "multi_clip" and scfg["clip_count"] == "3" and scfg["preset"] == "documentary_calm"
+
+
+def test_campaign_engine_v4_three_gates(tmp_path: Path) -> None:
+    """Verify Gate 1 RapidOCR Triage, Gate 2 Bandpass + Proofreader + Hook, and Gate 3 Brand/SafeZone Validator."""
+    import inspect
+
+    from src.director import _build_editorial_hook_fallback, _deterministic_glossary_repair
+    from src.editor.burned_captions import detect_burned_captions_v4
+    from src.editor.hyperframes_builder import build_hyperframes_project, run_hyperframes_qa
+    from src.rule_parser import extract_brand_glossary_and_specs
+    from src.stt_router import _extract_groq_mp3_chunks
+
+    # --- Gate 1: RapidOCR Burned-In Caption Triage ---
+    clean_mp4 = tmp_path / "clean_source.mp4"
+    burned_mp4 = tmp_path / "burned_source.mp4"
+
+    # Build clean textured 1080x1920 MP4 (no text in y=48%..90%)
+    clean_frame = np.full((1920, 1080, 3), (38, 46, 62), dtype=np.uint8)
+    cv2.circle(clean_frame, (540, 620), 160, (140, 170, 210), -1)
+    clean_png = tmp_path / "clean_frame.png"
+    cv2.imwrite(str(clean_png), clean_frame)
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(clean_png),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2.5",
+            "-t", "2.5", "-vf", "fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(clean_mp4),
+        ]
+    )
+    clean_triage = detect_burned_captions_v4(clean_mp4, sample_count=4)
+    assert clean_triage.has_burned_captions is False
+    assert clean_triage.mode == "full_production"
+
+    # Build 1080x1920 MP4 with bold burned-in subtitles inside y=48%..90%
+    from PIL import ImageFont
+
+    burned_img = Image.new("RGB", (1080, 1920), (24, 30, 44))
+    draw = ImageDraw.Draw(burned_img)
+    sub_font = ImageFont.truetype(str(ASSETS_DIR / "fonts" / "PlusJakartaSans-ExtraBold.ttf"), 46)
+    draw.rectangle([120, 1280, 960, 1410], fill=(12, 16, 26))
+    draw.text((160, 1318), "SUNSCREEN KAHF BIRU SPF 30", font=sub_font, fill=(255, 255, 255))
+    burned_png = tmp_path / "burned_frame.png"
+    burned_img.save(str(burned_png))
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(burned_png),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2.5",
+            "-t", "2.5", "-vf", "fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(burned_mp4),
+        ]
+    )
+    burned_triage = detect_burned_captions_v4(burned_mp4, sample_count=4)
+    assert burned_triage.has_burned_captions is True
+    assert burned_triage.mode == "brand_wrap_polish"
+    assert burned_triage.hits >= 2
+    assert any("KAHF" in t.upper() for t in burned_triage.detected_texts)
+
+    # --- Gate 2: Bandpass Filter + Glossary Extractor + STT Repair + Editorial Hook ---
+    stt_src = inspect.getsource(_extract_groq_mp3_chunks)
+    assert "highpass=f=180" in stt_src and "lowpass=f=3800" in stt_src
+    bp_dir = tmp_path / "bp_audio"
+    bp_dir.mkdir(parents=True, exist_ok=True)
+    mp3_chunks = _extract_groq_mp3_chunks(burned_mp4, bp_dir, preprocess_vocals=True)
+    assert len(mp3_chunks) == 1 and mp3_chunks[0][0].is_file() and mp3_chunks[0][0].stat().st_size > 200
+
+    glossary, badges = extract_brand_glossary_and_specs(
+        "Brief campaign Sunscreen Kahf Biru SPF 30 PA+++ No White Cast Ringan di kulit.\n"
+        "Keranjang kuning wajib Sunscreen Kahf.",
+        mentions=["@kahf"],
+        hashtags=["#SunscreenBiruKahf", "#CuanKahf"],
+    )
+    assert any("Kahf" in g for g in glossary)
+    assert any("SPF 30 PA+++" in b for b in badges)
+    assert any("NO WHITE CAST" in b.upper() for b in badges)
+
+    noisy_words = [
+        WordToken(word="Cobain", start=0.2, end=0.6),
+        WordToken(word="Ssanskrim", start=0.65, end=1.1),
+        WordToken(word="Kebiru", start=1.15, end=1.6),
+        WordToken(word="di", start=1.65, end=1.85),
+        WordToken(word="cerimini", start=1.9, end=2.3),
+        WordToken(word="market", start=2.35, end=2.7),
+    ]
+    repaired = _deterministic_glossary_repair(noisy_words, ["Sunscreen Kahf Biru", "Kahf"])
+    joined = " ".join(w.word for w in repaired).lower()
+    assert "sunscreen" in joined and "kahf" in joined and "biru" in joined
+
+    rules = CampaignRules(
+        mode="clip",
+        min_duration_sec=3.0,
+        max_duration_sec=20.0,
+        required_hashtags=["#SunscreenBiruKahf"],
+        required_mentions=["@kahf"],
+        brand_glossary=["Sunscreen Kahf Biru", "Kahf"],
+        product_spec_badges=["SPF 30 PA+++", "NO WHITE CAST", "RINGAN CEPAT MERESAP"],
+        campaign_summary="Brief review Sunscreen Kahf Biru SPF 30 PA+++ No White Cast.",
+    )
+    ed_hook = _build_editorial_hook_fallback(rules, repaired)
+    assert 3 <= len(ed_hook.split()) <= 7
+    assert "KAHF" in ed_hook or "SPF" in ed_hook
+
+    # --- Master Render 5.0s Clip + Gate 3 Validator & Safe Zone 2026 + HyperFrames ---
+    base_5s = tmp_path / "base_5s.mp4"
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(clean_png),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t", "5.0", "-vf", "fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(base_5s),
+        ]
+    )
+    cue_ok = DirectorCueSheet(
+        clip_id="clip_v4",
+        start_sec=0.0,
+        end_sec=5.0,
+        archetype="product_spec_commercial",
+        palette_name="skincare_navy",
+        font_pairing="modern_tech_clean",
+        hook_banner_text="SUNSCREEN KAHF BIRU ANTI LENGKET",
+        spec_badge_text="SPF 30 PA+++",
+        product_spec_badges=["SPF 30 PA+++", "NO WHITE CAST", "RINGAN CEPAT MERESAP"],
+        execution_mode="brand_wrap_polish",
+        has_burned_captions=True,
+        captions_rendered=False,
+        zoom_cues=[ZoomCue(time=2.5, scale=1.05, duration=2.0)],
+        caption_draft="Review jujur Sunscreen Kahf Biru @kahf #SunscreenBiruKahf",
+    )
+    out_v4 = tmp_path / "out_v4.mp4"
+    master_render_clip(
+        reframed_video=base_5s,
+        ass_path=None,
+        cue_sheet=cue_ok,
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path / "render_v4",
+        output_mp4=out_v4,
+    )
+    rep_ok = validate_clip(out_v4, cue_ok.caption_draft, rules, cue_sheet=cue_ok, check_loudness=False)
+    assert rep_ok.passed, f"Gate 3 should pass valid brand_wrap_polish clip: {rep_ok.errors}"
+    assert rep_ok.metrics["safe_zone_2026"] is True
+    assert rep_ok.metrics["captions_rendered"] is False
+    assert rep_ok.metrics["execution_mode"] == "brand_wrap_polish"
+
+    # Negative check 1: Double-Caption Violation
+    cue_dup = cue_ok.model_copy(update={"captions_rendered": True})
+    rep_dup = validate_clip(out_v4, cue_dup.caption_draft, rules, cue_sheet=cue_dup, check_loudness=False)
+    assert rep_dup.passed is False
+    assert any("Double-Caption" in e for e in rep_dup.errors)
+
+    # Negative check 2: Brand Spelling Error in Overlay
+    cue_typo = cue_ok.model_copy(update={"hook_banner_text": "SUNSCREEN KAHFF BIRU TERBAIK"})
+    rep_typo = validate_clip(out_v4, cue_typo.caption_draft, rules, cue_sheet=cue_typo, check_loudness=False)
+    assert rep_typo.passed is False
+    assert any("Brand Spelling" in e for e in rep_typo.errors)
+
+    # HyperFrames Staggered Badges + Burned-Caption Hard-Skip Lint Check
+    hf_v4 = tmp_path / "hf_v4"
+    build_hyperframes_project(
+        reframed_video=base_5s,
+        cue_sheet=cue_ok,
+        words=repaired,
+        assets_dir=ASSETS_DIR,
+        project_dir=hf_v4,
+    )
+    assert (hf_v4 / "compositions" / "spec-badge.html").is_file()
+    assert (hf_v4 / "compositions" / "spec-badge-1.html").is_file()
+    assert (hf_v4 / "compositions" / "spec-badge-2.html").is_file()
+    assert not (hf_v4 / "compositions" / "captions.html").exists()
+    qa = run_hyperframes_qa(hf_v4, timeout_sec=120)
+    assert qa["lint_ok"], f"HyperFrames v4 lint failed: {qa['lint_raw']}"
+
 
 

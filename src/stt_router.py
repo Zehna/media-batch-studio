@@ -40,32 +40,45 @@ def _probe_duration(path: Path) -> float:
     return float((res.stdout or "0").strip() or 0.0)
 
 
-def _extract_groq_mp3_chunks(video_path: Path, tmp_dir: Path) -> list[tuple[Path, float]]:
-    """Extract lightweight 16kHz 32kbps mono MP3 and segment into <=20MB chunks for Groq."""
+def _extract_groq_mp3_chunks(
+    video_path: Path,
+    tmp_dir: Path,
+    preprocess_vocals: bool = True,
+) -> list[tuple[Path, float]]:
+    """Extract lightweight 16kHz 32kbps mono MP3 with vocal bandpass pre-filter for STT."""
     full_mp3 = tmp_dir / "full.mp3"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(video_path),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-b:a",
-            "32k",
-            str(full_mp3),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=300,
-    )
+    base_cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+    ]
+    vocal_af = ["-af", "highpass=f=180,lowpass=f=3800,afftdn=nf=-25"] if preprocess_vocals else []
+    try:
+        subprocess.run(
+            base_cmd + vocal_af + ["-b:a", "32k", str(full_mp3)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+    except subprocess.CalledProcessError:
+        # Retry cleanly without afftdn if input sample rate/layout tripped noise filter
+        subprocess.run(
+            base_cmd + ["-b:a", "32k", str(full_mp3)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
 
     if full_mp3.stat().st_size <= MAX_CHUNK_BYTES:
         return [(full_mp3, 0.0)]
@@ -105,7 +118,12 @@ def _extract_groq_mp3_chunks(video_path: Path, tmp_dir: Path) -> list[tuple[Path
     return out
 
 
-def _call_groq_audio_file(audio_path: Path, api_key: str, language: str = "auto") -> dict:
+def _call_groq_audio_file(
+    audio_path: Path,
+    api_key: str,
+    language: str = "auto",
+    initial_prompt: str = "",
+) -> dict:
     data: dict[str, object] = {
         "model": GROQ_WHISPER_MODEL,
         "response_format": "verbose_json",
@@ -114,6 +132,8 @@ def _call_groq_audio_file(audio_path: Path, api_key: str, language: str = "auto"
     }
     if language and language != "auto":
         data["language"] = language
+    if initial_prompt.strip():
+        data["prompt"] = initial_prompt.strip()[:450]
 
     headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "ClipCloud-Unified/3.0"}
     last_err = ""
@@ -150,13 +170,20 @@ def transcribe_with_groq(
     api_key: str,
     language: str = "auto",
     workdir: Path | None = None,
+    initial_prompt: str = "",
+    preprocess_vocals: bool = True,
 ) -> list[WordToken]:
-    """Run Groq whisper-large-v3-turbo cleanly across MP3 chunks with drift-free offsets."""
+    """Run Groq whisper-large-v3-turbo with vocal bandpass filter & brief glossary prompt."""
     tokens: list[WordToken] = []
     with tempfile.TemporaryDirectory(dir=str(workdir) if workdir else None) as tmp_str:
-        chunks = _extract_groq_mp3_chunks(video_path, Path(tmp_str))
+        chunks = _extract_groq_mp3_chunks(video_path, Path(tmp_str), preprocess_vocals=preprocess_vocals)
         for cpath, offset in chunks:
-            payload = _call_groq_audio_file(cpath, api_key=api_key, language=language)
+            payload = _call_groq_audio_file(
+                cpath,
+                api_key=api_key,
+                language=language,
+                initial_prompt=initial_prompt,
+            )
             words = payload.get("words") or []
             if words:
                 for w in words:
@@ -193,17 +220,25 @@ def transcribe_audio_smart(
     total_duration: float | None = None,
     workdir: Path | None = None,
     prefer_local_precision: bool = False,
+    brand_glossary: list[str] | None = None,
+    preprocess_vocals: bool = True,
 ) -> list[WordToken]:
     """
-    Zero-downtime STT cascade:
-    - Primary: Groq whisper-large-v3-turbo (ultra-fast across multi-hour audio) unless local precision requested on tiny clip
-    - Automatic Fallback: faster-whisper CPU (single-pass small <=4m, or multi-window tiny scout >4m)
+    Gate 2 Brief-Grounded STT Cascade:
+    - Isolates voice via FFmpeg bandpass filter (`highpass=f=180,lowpass=f=3800,afftdn=nf=-25`).
+    - Injects brief `brand_glossary` into Groq Whisper `prompt` or faster-whisper `initial_prompt`.
+    - Primary: Groq whisper-large-v3-turbo -> Fallback: faster-whisper CPU.
     """
     from src.director import transcribe_words
 
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     dur = float(total_duration or 0.0)
     lang_arg = (language or "auto").strip().lower()
+    glossary_prompt = (
+        "Istilah wajib, nama brand, produk & ejaan benar: " + ", ".join(brand_glossary[:14])
+        if brand_glossary
+        else ""
+    )
 
     use_groq = bool(groq_key) and not (prefer_local_precision and 0 < dur <= 90.0)
     if use_groq:
@@ -213,6 +248,8 @@ def transcribe_audio_smart(
                 api_key=groq_key,
                 language=lang_arg,
                 workdir=workdir,
+                initial_prompt=glossary_prompt,
+                preprocess_vocals=preprocess_vocals,
             )
             if tokens:
                 return tokens
@@ -225,4 +262,6 @@ def transcribe_audio_smart(
         language=fw_lang,
         total_duration=total_duration,
         workdir=workdir,
+        initial_prompt=glossary_prompt,
+        preprocess_vocals=preprocess_vocals,
     )

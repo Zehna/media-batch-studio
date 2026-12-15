@@ -11,13 +11,19 @@ import sys
 from pathlib import Path
 
 from plugins.publishers.registry import dispatch_publish_webhook
-from src.director import _extract_top_keywords, direct_multi_clips
+from src.director import (
+    _deterministic_glossary_repair,
+    _extract_top_keywords,
+    direct_multi_clips,
+    proofread_transcript_and_hook,
+)
 from src.editor.broll_fetcher import fetch_and_prepare_broll
+from src.editor.burned_captions import detect_burned_captions_v4
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.hyperframes_builder import render_clip_dual_engine
 from src.editor.kinetic_captions import generate_kinetic_ass
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
-from src.editor.smart_crop import detect_burned_captions, smart_reframe_video
+from src.editor.smart_crop import smart_reframe_video
 from src.models import BRollCue, DirectorCueSheet, JobSpec, SfxCue, UnifiedPlan, ZoomCue
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
 from src.publishers.notifier import (
@@ -139,7 +145,9 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             language=job.language,
             total_duration=v_info.duration,
             workdir=work_dir,
+            brand_glossary=rules.brand_glossary,
         )
+        words = _deterministic_glossary_repair(words, rules.brand_glossary)
 
     clips: list[DirectorCueSheet] = []
     if main_video and v_info and rules.mode != "thread":
@@ -230,7 +238,13 @@ def cmd_render(args: argparse.Namespace) -> None:
         ]
     )
 
-    if plan.job.dead_air_cut:
+    # Gate 1: Burned-In Caption Triage BEFORE Dead-Air Cut
+    triage = detect_burned_captions_v4(raw_seg)
+    has_burned_caps = triage.has_burned_captions
+    cue_sheet.has_burned_captions = has_burned_caps
+    cue_sheet.execution_mode = triage.mode
+
+    if plan.job.dead_air_cut and not has_burned_caps:
         cut_res = cut_dead_air(raw_seg, cut_seg, margin_sec=0.15, audio_threshold=0.04)
         remapped_zooms, remapped_brolls, remapped_sfx = _remap_clip_cues(
             cue_sheet, cut_res.kept_intervals
@@ -249,10 +263,18 @@ def cmd_render(args: argparse.Namespace) -> None:
             total_duration=cut_info.duration,
             workdir=stage_dir,
             prefer_local_precision=True,
+            brand_glossary=plan.rules.brand_glossary,
         )
         if cut_info.has_audio
         else []
     )
+    if cut_words:
+        cut_words, proof_hook, proof_badges = proofread_transcript_and_hook(cut_words, plan.rules)
+        if plan.job.auto_hook and proof_hook:
+            cue_sheet.hook_banner_text = proof_hook[:52]
+        if proof_badges:
+            cue_sheet.product_spec_badges = proof_badges[:3]
+            cue_sheet.spec_badge_text = cue_sheet.product_spec_badges[0]
 
     crop_res = smart_reframe_video(
         cut_seg,
@@ -269,7 +291,9 @@ def cmd_render(args: argparse.Namespace) -> None:
     active_accent = plan.rules.accent_color_hex.strip() or palette.accent_10
 
     final_ass_path: Path | None = None
-    if cue_sheet.subtitle_style != "none" and not detect_burned_captions(reframed_seg) and cut_words:
+    should_render_caps = (cue_sheet.subtitle_style != "none") and (not has_burned_caps) and bool(cut_words)
+    cue_sheet.captions_rendered = should_render_caps
+    if should_render_caps:
         final_ass_path = generate_kinetic_ass(
             cut_words,
             ass_path,

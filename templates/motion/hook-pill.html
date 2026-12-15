@@ -13,26 +13,40 @@
     }
     .hook-stage {
       position: absolute;
-      left: 65px;
-      top: 280px;
-      width: 835px;
+      left: 120px;
+      top: 294px;
+      width: 780px;
       display: flex;
       justify-content: center;
       overflow: hidden;
     }
     .hook-pill {
-      max-width: 820px;
-      padding: 20px 36px;
-      border-radius: 14px;
-      background: rgba(15, 23, 42, 0.86);
-      border: 2px solid rgba(255, 255, 255, 0.18);
+      position: relative;
+      max-width: 780px;
+      padding: 20px 34px;
+      border-radius: 16px;
+      background: rgba(7, 10, 18, 0.74);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.20);
       color: #FFFFFF;
       font-family: "HFHookFont", "Playfair Display", "Montserrat", sans-serif;
-      font-size: 56px;
+      font-size: 52px;
       font-weight: 700;
       line-height: 1.15;
       text-align: center;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    .hook-pill::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 64px;
+      height: 3px;
+      border-radius: 0 0 3px 3px;
+      background: #F59E0B;
     }
   </style>
   <div id="root" data-composition-id="hook-pill" data-width="1080" data-height="1920">

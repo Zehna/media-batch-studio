@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from src.editor.ffprobe_utils import measure_loudness, probe_media
 from src.models import CampaignRules, DirectorCueSheet, PreFlightReport, ThreadPostPlan
+from src.style_presets import SAFE_ZONE_2026
 
 
 def _find_forbidden(text: str, forbidden_words: list[str]) -> list[str]:
@@ -17,6 +19,38 @@ def _find_forbidden(text: str, forbidden_words: list[str]) -> list[str]:
         pattern = rf"\b{re.escape(word)}\b" if word.isalnum() else re.escape(word)
         if re.search(pattern, text, flags=re.I):
             hits.append(word)
+    return hits
+
+
+def _find_glossary_mismatches(text: str, brand_glossary: list[str]) -> list[tuple[str, str]]:
+    """Detect probable misspelled brand/glossary n-grams in rendered overlays/captions."""
+    if not text or not brand_glossary:
+        return []
+    tokens = re.findall(r"[A-Za-z0-9+]+", text)
+    if not tokens:
+        return []
+
+    lowered_text = text.lower()
+    hits: list[tuple[str, str]] = []
+    for raw_term in brand_glossary:
+        term = raw_term.strip()
+        term_parts = re.findall(r"[A-Za-z0-9+]+", term)
+        if not term_parts or len(term) < 4:
+            continue
+        if re.search(rf"\b{re.escape(term)}\b", lowered_text, flags=re.I):
+            continue
+        n = len(term_parts)
+        norm_term = " ".join(term_parts).lower()
+        for idx in range(0, max(0, len(tokens) - n + 1)):
+            cand = " ".join(tokens[idx : idx + n])
+            norm_cand = cand.lower()
+            if norm_cand == norm_term:
+                continue
+            if abs(len(norm_cand) - len(norm_term)) > max(3, int(len(norm_term) * 0.35)):
+                continue
+            if SequenceMatcher(None, norm_cand, norm_term).ratio() >= 0.78:
+                hits.append((cand, term))
+                break
     return hits
 
 
@@ -42,9 +76,43 @@ def validate_clip(
     metrics["fps"] = round(info.fps, 2)
     metrics["video_codec"] = info.video_codec
     metrics["audio_codec"] = info.audio_codec or "none"
+    metrics["brand_glossary_count"] = len(rules.brand_glossary)
+
+    safe_ok = (
+        int(SAFE_ZONE_2026.get("y_min", 0)) >= 288
+        and int(SAFE_ZONE_2026.get("x_min", 0)) >= 120
+        and int(SAFE_ZONE_2026.get("x_max", 1080)) <= 888
+        and int(SAFE_ZONE_2026.get("y_max", 1920)) <= 1248
+        and int(SAFE_ZONE_2026.get("subtitle_x_max", 1080)) <= 780
+    )
+    metrics["safe_zone_2026"] = safe_ok
+    if not safe_ok:
+        errors.append("Overlay layout violates Cross-Platform Safe Zone 2026 margins")
+
     if cue_sheet is not None:
         metrics["archetype"] = cue_sheet.archetype
         metrics["palette"] = cue_sheet.palette_name
+        metrics["execution_mode"] = cue_sheet.execution_mode
+        metrics["has_burned_captions"] = cue_sheet.has_burned_captions
+        metrics["captions_rendered"] = cue_sheet.captions_rendered
+
+        # Gate 3 Double-Caption Guard
+        if cue_sheet.has_burned_captions and cue_sheet.captions_rendered:
+            errors.append(
+                "Gate 3 Double-Caption Violation: has_burned_captions=True but captions_rendered=True"
+            )
+        if cue_sheet.has_burned_captions and cue_sheet.execution_mode != "brand_wrap_polish":
+            warnings.append(
+                f"Burned captions active but execution_mode={cue_sheet.execution_mode} (expected brand_wrap_polish)"
+            )
+        if len(cue_sheet.hook_banner_text.split()) > 9:
+            warnings.append("Hook pill text exceeds recommended 5-7 editorial words")
+        if cue_sheet.product_spec_badges:
+            spec_y0 = int(SAFE_ZONE_2026.get("spec_y_min", 860))
+            spec_ymax = int(SAFE_ZONE_2026.get("spec_y_max", 1100))
+            last_row_bottom = spec_y0 + (min(3, len(cue_sheet.product_spec_badges)) - 1) * 72 + 56
+            if last_row_bottom > spec_ymax + 20:
+                errors.append(f"Spec callouts overflow Safe Zone 2026 bottom bound ({last_row_bottom}px)")
 
     if info.video_codec.lower() != "h264":
         errors.append(f"Video codec must be h264, got {info.video_codec}")
@@ -75,7 +143,16 @@ def validate_clip(
 
     combined_text = caption_text
     if cue_sheet:
-        combined_text = f"{caption_text}\n{cue_sheet.hook_banner_text}"
+        combined_text = "\n".join(
+            [
+                caption_text,
+                cue_sheet.hook_banner_text,
+                " ".join(cue_sheet.product_spec_badges or []),
+            ]
+        )
+        overlay_text = "\n".join([cue_sheet.hook_banner_text, " ".join(cue_sheet.product_spec_badges or [])])
+        for bad_brand, canonical in _find_glossary_mismatches(overlay_text, rules.brand_glossary):
+            errors.append(f"Gate 3 Brand Spelling Error: '{bad_brand}' should match glossary '{canonical}'")
 
     lower_caption = caption_text.lower()
     for tag in rules.required_hashtags:

@@ -65,6 +65,8 @@ def _build_captions_composition(
 ) -> bool:
     if not words or not template_path.is_file():
         return False
+    if not cue_sheet.captions_rendered or cue_sheet.has_burned_captions or cue_sheet.subtitle_style == "none":
+        return False
 
     chunks = group_words_into_chunks(words, max_words=3)
     if not chunks:
@@ -75,7 +77,7 @@ def _build_captions_composition(
         for k in (cue_sheet.caption_keywords_highlight or [])
         if k.strip()
     }
-    cap_top = 900 if split_screen else 1100
+    cap_top = 900 if split_screen else 1120
 
     group_divs: list[str] = []
     tweens: list[str] = []
@@ -208,9 +210,9 @@ def build_hyperframes_project(
             f'data-width="1080" data-height="1920"></div>'
         )
 
-    # Track 2: Frosted Hook Pill (0-3s)
+    # Track 2: Frosted Hook Pill (0-2.5s) in Safe Zone 2026 top band
     if cue_sheet.hook_banner_text.strip() and (tpl_dir / "hook-pill.html").is_file():
-        h_dur = min(3.0, dur)
+        h_dur = min(2.5, dur)
         tpl_hook = (tpl_dir / "hook-pill.html").read_text(encoding="utf-8")
         (comp_dir / "hook-pill.html").write_text(
             tpl_hook.replace("__HOOK_DUR__", f"{h_dur:.3f}").replace(
@@ -225,24 +227,33 @@ def build_hyperframes_project(
             f'data-variable-values="{var_json}" data-width="1080" data-height="1920"></div>'
         )
 
-    # Track 3: Optional Product Spec Badge OR Subtle Lower-Third
-    if cue_sheet.spec_badge_text and dur >= 4.2 and (tpl_dir / "spec-badge.html").is_file():
-        st = max(3.2, min(dur - 1.9, float(cue_sheet.spec_badge_time)))
-        sp_dur = min(1.9, dur - st)
-        if sp_dur >= 1.0:
-            tpl_spec = (tpl_dir / "spec-badge.html").read_text(encoding="utf-8")
-            (comp_dir / "spec-badge.html").write_text(
-                tpl_spec.replace("__SPEC_DUR__", f"{sp_dur:.3f}").replace(
-                    "__SPEC_TEXT__", html.escape(cue_sheet.spec_badge_text.strip())
-                ),
-                encoding="utf-8",
+    # Track 3 (+7/8): Staggered Product Spec Badges in 2nd half (or fallback lower-third)
+    spec_items = [s.strip() for s in (cue_sheet.product_spec_badges or []) if str(s).strip()][:3]
+    if not spec_items and cue_sheet.spec_badge_text and cue_sheet.spec_badge_text.strip():
+        spec_items = [cue_sheet.spec_badge_text.strip()]
+
+    if spec_items and dur >= 4.2 and (tpl_dir / "spec-badge.html").is_file():
+        tpl_spec = (tpl_dir / "spec-badge.html").read_text(encoding="utf-8")
+        spec_base_st = max(2.8, min(dur - 1.8, max(float(cue_sheet.spec_badge_time), dur * 0.45)))
+        for b_idx, b_text in enumerate(spec_items):
+            st_i = spec_base_st + (b_idx * 0.35)
+            sp_dur = min(2.4, dur - st_i)
+            if sp_dur < 0.9:
+                continue
+            comp_id = "spec-badge" if b_idx == 0 else f"spec-badge-{b_idx}"
+            track_idx = 3 if b_idx == 0 else (6 + b_idx)
+            spec_y = 860 + (b_idx * 72)
+            rendered_spec = (
+                tpl_spec.replace("__COMP_ID__", comp_id)
+                .replace("__SPEC_Y__", str(spec_y))
+                .replace("__SPEC_DUR__", f"{sp_dur:.3f}")
+                .replace("__SPEC_TEXT__", html.escape(b_text))
             )
-            spec_vars = html.escape(
-                json.dumps({"specText": cue_sheet.spec_badge_text.strip(), "accentColor": active_accent})
-            )
+            (comp_dir / f"{comp_id}.html").write_text(rendered_spec, encoding="utf-8")
+            spec_vars = html.escape(json.dumps({"specText": b_text, "accentColor": active_accent}))
             hosts.append(
-                f'      <div id="spec-badge" data-composition-id="spec-badge" data-composition-src="compositions/spec-badge.html" '
-                f'data-start="{st:.3f}" data-duration="{sp_dur:.3f}" data-track-index="3" data-track-kind="graphics" '
+                f'      <div id="{comp_id}" data-composition-id="{comp_id}" data-composition-src="compositions/{comp_id}.html" '
+                f'data-start="{st_i:.3f}" data-duration="{sp_dur:.3f}" data-track-index="{track_idx}" data-track-kind="graphics" '
                 f'data-variable-values="{spec_vars}" data-width="1080" data-height="1920"></div>'
             )
     elif cue_sheet.lower_third_text and dur >= 4.2 and (tpl_dir / "lower-third.html").is_file():
@@ -265,12 +276,12 @@ def build_hyperframes_project(
                 f'data-variable-values="{lt_vars}" data-width="1080" data-height="1920"></div>'
             )
 
-    # Track 4: Optional Drive Logo Watermark
+    # Track 4: Optional Drive Logo Watermark (Safe Zone 2026 right margin >= 192px)
     if copied_logo:
-        wm_y = 865 if valid_brolls else 415
+        wm_y = 865 if valid_brolls else 420
         hosts.append(
             f'      <img id="brand-watermark" class="clip" src="assets/logo.png" alt="Logo" data-start="0" data-duration="{dur:.3f}" '
-            f'data-track-index="4" style="position:absolute; right:188px; top:{wm_y}px; max-width:128px; max-height:64px; opacity:0.85; object-fit:contain;" data-layout-ignore />'
+            f'data-track-index="4" style="position:absolute; right:192px; top:{wm_y}px; max-width:128px; max-height:64px; opacity:0.85; object-fit:contain;" data-layout-ignore />'
         )
 
     # Track 5: Minimal 5px Top-Edge Progress Bar
@@ -287,16 +298,21 @@ def build_hyperframes_project(
             f'data-variable-values="{p_vars}" data-width="1080" data-height="1920"></div>'
         )
 
-    # Track 6: Editorial Kinetic Captions
-    if _build_captions_composition(
-        words=words,
-        cue_sheet=cue_sheet,
-        accent_hex=active_accent,
-        font_size=archetype.subtitle_font_size,
-        text_case=archetype.subtitle_case,
-        split_screen=split_screen,
-        template_path=tpl_dir / "captions-overlay.html",
-        out_path=comp_dir / "captions.html",
+    # Track 6: Editorial Kinetic Captions (Gate 1 HARD-SKIP if burned-in captions exist)
+    if (
+        cue_sheet.captions_rendered
+        and not cue_sheet.has_burned_captions
+        and cue_sheet.subtitle_style != "none"
+        and _build_captions_composition(
+            words=words,
+            cue_sheet=cue_sheet,
+            accent_hex=active_accent,
+            font_size=archetype.subtitle_font_size,
+            text_case=archetype.subtitle_case,
+            split_screen=split_screen,
+            template_path=tpl_dir / "captions-overlay.html",
+            out_path=comp_dir / "captions.html",
+        )
     ):
         hosts.append(
             f'      <div id="captions" data-composition-id="captions" data-composition-src="compositions/captions.html" '
@@ -417,14 +433,33 @@ def package_editable_project_zip(project_dir: Path, out_zip: Path) -> Path:
     return out_zip
 
 
-def run_hyperframes_qa(project_dir: Path, timeout_sec: int = 90) -> dict:
-    """Run `npx hyperframes lint` + `check --json` on assembled project."""
+def _resolve_hyperframes_cmd() -> list[str]:
+    """Prefer installed/cached `hyperframes` binary directly to avoid slow npx wrapper overhead."""
+    direct = shutil.which("hyperframes")
+    if direct:
+        return [direct]
+    npx_root = Path.home() / ".npm" / "_npx"
+    if npx_root.is_dir():
+        cands = sorted(
+            npx_root.glob("*/node_modules/.bin/hyperframes"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for cand in cands:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return [str(cand)]
+    return ["npx", "--yes", "hyperframes"]
+
+
+def run_hyperframes_qa(project_dir: Path, timeout_sec: int = 120) -> dict:
+    """Run `hyperframes lint` + `check --json` on assembled project."""
     env = dict(os.environ)
     env["HYPERFRAMES_NO_UPDATE_CHECK"] = "1"
     env["PRODUCER_LOW_MEMORY_MODE"] = "1"
+    hf_cmd = _resolve_hyperframes_cmd()
 
     lint_res = subprocess.run(
-        ["npx", "--yes", "hyperframes", "lint", ".", "--json"],
+        [*hf_cmd, "lint", ".", "--json"],
         cwd=str(project_dir),
         capture_output=True,
         text=True,
@@ -440,9 +475,7 @@ def run_hyperframes_qa(project_dir: Path, timeout_sec: int = 90) -> dict:
     try:
         chk_res = subprocess.run(
             [
-                "npx",
-                "--yes",
-                "hyperframes",
+                *hf_cmd,
                 "check",
                 ".",
                 "--json",
@@ -525,16 +558,14 @@ def render_clip_dual_engine(
             cache_dir.mkdir(parents=True, exist_ok=True)
             hf_raw = workdir / f"{cue_sheet.clip_id}_hf_raw.mp4"
 
-            qa = run_hyperframes_qa(hf_dir, timeout_sec=90)
+            qa = run_hyperframes_qa(hf_dir, timeout_sec=120)
             logger.info("HyperFrames QA lint_ok=%s check_ok=%s", qa["lint_ok"], qa["check_ok"])
             if not qa["lint_ok"]:
                 raise RuntimeError(f"HyperFrames lint failed: {qa['lint_raw']}")
 
             subprocess.run(
                 [
-                    "npx",
-                    "--yes",
-                    "hyperframes",
+                    *_resolve_hyperframes_cmd(),
                     "render",
                     ".",
                     "-f",

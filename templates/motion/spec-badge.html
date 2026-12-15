@@ -13,50 +13,54 @@
     }
     .spec-wrap {
       position: absolute;
-      left: 65px;
-      top: 415px;
+      left: 120px;
+      top: __SPEC_Y__px;
+      max-width: 600px;
     }
     .spec-card {
       display: inline-flex;
       align-items: center;
-      gap: 14px;
-      padding: 14px 24px;
+      gap: 12px;
+      padding: 13px 22px;
       border-radius: 12px;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(7, 10, 18, 0.74);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.20);
       color: #FFFFFF;
       font-family: "HFBodyFont", "Inter", sans-serif;
-      font-size: 28px;
+      font-size: 26px;
       font-weight: 600;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.05em;
       text-transform: uppercase;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.26);
     }
     .spec-dot {
-      width: 14px;
-      height: 14px;
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
-      background: #38BDF8;
+      background: #F59E0B;
       flex-shrink: 0;
     }
   </style>
-  <div id="root" data-composition-id="spec-badge" data-width="1080" data-height="1920">
-    <div id="spec-badge-clip" class="clip spec-wrap" data-start="0" data-duration="__SPEC_DUR__">
-      <div id="spec-badge-card" class="spec-card">
-        <span id="spec-badge-dot" class="spec-dot"></span>
-        <span id="spec-badge-text" data-var-text="specText">__SPEC_TEXT__</span>
+  <div id="root" data-composition-id="__COMP_ID__" data-width="1080" data-height="1920">
+    <div id="__COMP_ID__-clip" class="clip spec-wrap" data-start="0" data-duration="__SPEC_DUR__">
+      <div id="__COMP_ID__-card" class="spec-card">
+        <span id="__COMP_ID__-dot" class="spec-dot"></span>
+        <span id="__COMP_ID__-text" data-var-text="specText">__SPEC_TEXT__</span>
       </div>
     </div>
   </div>
   <script>
     const vars = window.__hyperframes?.getVariables?.() || {};
-    const card = document.getElementById("spec-badge-card");
-    const dot = document.getElementById("spec-badge-dot");
+    const card = document.getElementById("__COMP_ID__-card");
+    const dot = document.getElementById("__COMP_ID__-dot");
     if (card && vars.bgColor) card.style.background = vars.bgColor;
     if (dot && vars.accentColor) dot.style.background = vars.accentColor;
     const dur = __SPEC_DUR__;
     const tl = gsap.timeline({ paused: true });
-    tl.fromTo("#spec-badge-card", { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: 0.16, ease: "power3.out" }, 0);
-    tl.fromTo("#spec-badge-card", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, Math.max(0.2, dur - 0.20));
-    window.__timelines["spec-badge"] = tl;
+    tl.fromTo("#__COMP_ID__-card", { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: 0.16, ease: "power3.out" }, 0);
+    tl.fromTo("#__COMP_ID__-card", { opacity: 1 }, { opacity: 0, duration: 0.18, ease: "power2.in", immediateRender: false }, Math.max(0.2, dur - 0.20));
+    window.__timelines["__COMP_ID__"] = tl;
   </script>
 </template>

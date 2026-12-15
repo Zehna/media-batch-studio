@@ -13,10 +13,10 @@ Platform Auto-Clipper & Motion Campaign Studio open-source 100% yang berjalan di
    - `plugins/assets/stock_router.py`: **Pexels Video -> Pixabay Video -> Openverse CC0/CC-BY Image (Ken Burns)** + Iconify SVG.
    - `plugins/publishers/registry.py`: Meta Threads, Instagram Reels, TikTok (`cookies.txt` fallback privat), Telegram Mirror, dan `PUBLISH_WEBHOOK_URL`.
    - `presets/`: `palettes.json`, `font_pairings.json`, dan 5 `archetypes/*.json` (`clean_editorial_minimal`, `kinetic_ugc_hybrid`, `documentary_calm`, `product_spec_commercial`, `split_screen_proof`).
-3. **Unified Ingestion, Groq STT & Multi-Clip Director (`src/`)**:
-   - `src/unified_loader.py`: Penyerapan lintas sumber (Drive/Docs/ZIP via `gdown`, GitHub Release `staging-inputs`, direct `.mp4`, dan `yt-dlp` dengan `YT_COOKIES`).
-   - `src/stt_router.py`: **Groq `whisper-large-v3-turbo`** (MP3 16kHz 32kbps `<=20MB` per chunk ber-offset presisi) dengan fallback otomatis ke **`faster-whisper` CPU**.
-   - `src/director.py`: `direct_video_cues()` dan `direct_multi_clips()` (memilih 1–10 segmen terbaik non-overlapping dengan word-boundary snapping & rotasi archetype anti-monoton).
+3. **Campaign Smart Editing Engine v4.0 (`src/`, `src/editor/burned_captions.py`)**:
+   - **Gate 1 — Accurate Burned-In Caption Triage**: CPU `RapidOCR` + `onnxruntime` dengan VideOCR SSIM crop skip di zona bawah/tengah (`y: 48%..90%, x: 8%..92%`). Bila video sudah punya subtitle terbakar, otomatis masuk mode **`brand_wrap_polish`** (HARD-SKIP duplicate `.ass`/HyperFrames captions & `cut_dead_air` demi menjaga beat musik UGC).
+   - **Gate 2 — Vocal Bandpass STT + Gemini Proofreader & Hook Rewriter**: Filter vokal FFmpeg (`highpass=f=180,lowpass=f=3800,afftdn=nf=-25`), injeksi `brand_glossary` dari Brief ke `whisper-large-v3-turbo` / `faster-whisper`, serta penulisan ulang Hook Editorial 5–7 kata utuh + ekstraksi `product_spec_badges`.
+   - **Gate 3 — Pre-Flight Brand Validator**: Cek anti double-caption (`has_burned_captions` vs `captions_rendered`), konsistensi ejaan glossary brand, dan kepatuhan koordinat Cross-Platform **Safe Zone 2026** (`120px` kiri, `192px` kanan, `288px` atas, `672px` bawah).
 4. **Pro 9:16 Reframer & Hybrid Cerdas Dual-Engine (`src/editor/`, `templates/motion/`)**:
    - `smart_crop.py`: PySceneDetect cut snap + 6% deadzone smoothing anti-jitter + Active Speaker Detection (`1.0s` histeresis) + `split_screen` + `blur_fit` + `original` + deteksi subtitle terbakar.
    - `hyperframes_builder.py` (**Hybrid Cerdas**):

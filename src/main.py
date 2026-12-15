@@ -11,15 +11,21 @@ import threading
 from pathlib import Path
 
 from plugins.publishers.registry import dispatch_publish_webhook
-from src.director import direct_multi_clips, direct_video_cues, transcribe_words
+from src.director import (
+    _deterministic_glossary_repair,
+    direct_multi_clips,
+    direct_video_cues,
+    proofread_transcript_and_hook,
+    transcribe_words,
+)
 from src.editor.broll_fetcher import fetch_and_prepare_broll
+from src.editor.burned_captions import detect_burned_captions_v4
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.hyperframes_builder import render_clip_dual_engine
 from src.editor.kinetic_captions import generate_kinetic_ass
 from src.editor.master_render import master_render_clip
 from src.editor.silence_cut import cut_dead_air, remap_timestamp
 from src.editor.smart_crop import (
-    detect_burned_captions,
     detect_scene_cuts,
     smart_reframe_video,
 )
@@ -244,7 +250,9 @@ def run_pipeline(
                     main_video,
                     total_duration=info.duration,
                     workdir=workdir,
+                    brand_glossary=rules.brand_glossary,
                 )
+                words = _deterministic_glossary_repair(words, rules.brand_glossary)
         elif rules.mode in {"clip", "both"}:
             raise FileNotFoundError(
                 "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
@@ -372,12 +380,32 @@ def run_pipeline(
                     ]
                 )
 
+                # Gate 1: Burned-In Caption Triage BEFORE Dead-Air Cut
+                triage = detect_burned_captions_v4(raw_segment)
+                has_burned_caps = triage.has_burned_captions
+                cue_sheet.has_burned_captions = has_burned_caps
+                cue_sheet.execution_mode = triage.mode
+                if has_burned_caps:
+                    logger.info(
+                        "Gate 1 Triage HIT (%d/%d frames, sample=%s) -> brand_wrap_polish (skip dead-air cut & captions)",
+                        triage.hits,
+                        triage.checked,
+                        triage.detected_texts[:2],
+                    )
+
                 cur_stage, cur_pct = 3, 62
-                if dead_air_enabled:
+                if dead_air_enabled and not has_burned_caps:
                     tracker.update(cur_stage, cur_pct, detail=f"Dead-air cut klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="~50 detik")
                     cut_res = cut_dead_air(raw_segment, cut_segment, margin_sec=0.15, audio_threshold=0.04)
                     remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, cut_res.kept_intervals)
                 else:
+                    if has_burned_caps:
+                        tracker.update(
+                            cur_stage,
+                            cur_pct,
+                            detail=f"Brand Wrap Polish (skip dead-air cut) klip {clip_idx + 1}/{len(cue_sheets)}...",
+                            eta_hint="~40 detik",
+                        )
                     shutil.copy2(raw_segment, cut_segment)
                     remapped_zooms, remapped_brolls, remapped_sfx = _remap_cues(cue_sheet, [(0.0, seg_dur)])
 
@@ -388,10 +416,18 @@ def run_pipeline(
                         total_duration=cut_info.duration,
                         workdir=stage_dir,
                         prefer_local_precision=True,
+                        brand_glossary=rules.brand_glossary,
                     )
                     if cut_info.has_audio
                     else []
                 )
+                if cut_words:
+                    cut_words, proof_hook, proof_badges = proofread_transcript_and_hook(cut_words, rules)
+                    if not override_hook and proof_hook:
+                        cue_sheet.hook_banner_text = proof_hook[:52]
+                    if proof_badges:
+                        cue_sheet.product_spec_badges = proof_badges[:3]
+                        cue_sheet.spec_badge_text = cue_sheet.product_spec_badges[0]
                 if typo_fixes:
                     cut_words = apply_typo_fixes(cut_words, typo_fixes)
 
@@ -411,9 +447,10 @@ def run_pipeline(
                 pairing = get_font_pairing(cue_sheet.font_pairing)
                 active_accent = rules.accent_color_hex.strip() or palette.accent_10
 
-                has_burned_caps = detect_burned_captions(reframed_segment)
                 final_ass_path: Path | None = None
-                if subtitle_style != "none" and not has_burned_caps and cut_words:
+                should_render_caps = (subtitle_style != "none") and (not has_burned_caps) and bool(cut_words)
+                cue_sheet.captions_rendered = should_render_caps
+                if should_render_caps:
                     final_ass_path = generate_kinetic_ass(
                         cut_words,
                         ass_path,
@@ -425,7 +462,7 @@ def run_pipeline(
                         split_screen=crop_res.used_split_screen,
                     )
                 elif has_burned_caps:
-                    logger.info("Burned captions detected in source footage; skipping duplicate ASS overlay")
+                    logger.info("Gate 1 HARD-SKIP: burned-in captions detected; omitting duplicate ASS/HyperFrames captions")
 
                 logo_path = _resolve_logo(assets.logos, rules.watermark_filename)
                 bgm_path = assets.bgm_files[0] if assets.bgm_files else None
