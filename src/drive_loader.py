@@ -124,13 +124,18 @@ def _download_single_remote(url: str, dest_dir: Path) -> None:
     sink = io.StringIO()
     with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         if is_drive_folder_url(url):
-            gdown.download_folder(
-                url=url,
-                output=str(dest_dir),
-                quiet=True,
-                use_cookies=False,
-                remaining_ok=True,
-            )
+            folder_params = inspect.signature(gdown.download_folder).parameters
+            folder_kwargs: dict = {
+                "url": url,
+                "output": str(dest_dir),
+                "quiet": True,
+                "use_cookies": False,
+            }
+            if "remaining_ok" in folder_params:
+                folder_kwargs["remaining_ok"] = True
+            if "retries" in folder_params:
+                folder_kwargs["retries"] = 2
+            gdown.download_folder(**folder_kwargs)
         else:
             dl_params = inspect.signature(gdown.download).parameters
             kwargs: dict = {
@@ -140,6 +145,8 @@ def _download_single_remote(url: str, dest_dir: Path) -> None:
             }
             if "fuzzy" in dl_params:
                 kwargs["fuzzy"] = True
+            if "retries" in dl_params:
+                kwargs["retries"] = 2
             file_id = extract_drive_file_id(url)
             if file_id and "id" in dl_params and "fuzzy" not in dl_params:
                 kwargs["id"] = file_id
@@ -212,7 +219,11 @@ def load_drive_assets(source: str, workdir: Path, extra_text: str = "") -> Drive
             _download_single_remote(nested_url, nested_dir)
             fetched_nested += 1
         except Exception as exc:
-            logger.warning("Nested Drive download skipped (%s)", type(exc).__name__)
+            logger.warning(
+                "Nested Drive download skipped (%s: %s)",
+                type(exc).__name__,
+                REDACTOR.redact(str(exc))[:180],
+            )
 
     _extract_safe_zips(input_dir)
     assets = _classify_files(input_dir)

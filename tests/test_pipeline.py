@@ -110,13 +110,31 @@ def test_rule_parser_docx_and_txt(tmp_path: Path) -> None:
     assert rules.watermark_filename == "brand_logo.png"
 
 
-def test_google_docs_and_nested_url_extraction() -> None:
+def test_google_docs_and_nested_url_extraction(tmp_path: Path, monkeypatch) -> None:
+    import gdown
+    from src.drive_loader import _download_single_remote
+
     doc_url = "https://docs.google.com/document/d/1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A/edit?usp=drivesdk"
     assert extract_google_doc_id(doc_url) == "1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A"
     body = f"Brief: {doc_url}\nMateri: https://drive.google.com/file/d/17WYJb78VO-thuhI/view)."
     urls = extract_drive_urls(body)
     assert len(urls) == 2
     assert urls[1] == "https://drive.google.com/file/d/17WYJb78VO-thuhI/view"
+
+    # Regression: gdown >= 6.x removed `remaining_ok` from `download_folder()`; ensure no TypeError.
+    called_folder: dict = {}
+
+    def _fake_gdown6_folder(url=None, id=None, output=None, quiet=False, use_cookies=True, retries=0):
+        called_folder.update({"url": url, "output": output, "quiet": quiet, "use_cookies": use_cookies, "retries": retries})
+        return []
+
+    monkeypatch.setattr(gdown, "download_folder", _fake_gdown6_folder)
+    folder_url = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQr?usp=sharing"
+    _download_single_remote(folder_url, tmp_path / "dl_folder")
+    assert called_folder["url"] == folder_url
+    assert called_folder["quiet"] is True
+    assert called_folder["use_cookies"] is False
+    assert called_folder["retries"] == 2
 
 
 def test_word_snapping_and_remap() -> None:

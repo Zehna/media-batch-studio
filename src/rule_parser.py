@@ -32,6 +32,12 @@ def extract_document_text(path: Path) -> str:
                     row_txt = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
                     if row_txt:
                         parts.append(row_txt)
+            # Capture embedded hyperlinks (e.g., "Link Materi" pointing to Drive folder/video)
+            for rel in getattr(doc.part, "rels", {}).values():
+                if "hyperlink" in str(getattr(rel, "reltype", "")).lower():
+                    target = str(getattr(rel, "_target", "") or "").strip()
+                    if target and target.startswith(("http://", "https://")):
+                        parts.append(target)
             return "\n".join(parts).strip()
         if ext in {".txt", ".md"}:
             return path.read_text(encoding="utf-8", errors="ignore").strip()
