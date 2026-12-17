@@ -32,6 +32,36 @@ class UnifiedAssets:
     brief_docs: list[Path] = field(default_factory=list)
     logos: list[Path] = field(default_factory=list)
     bgm_files: list[Path] = field(default_factory=list)
+    diagnostic_summary: str = ""
+
+
+EXTERNAL_VIDEO_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.|vt\.|vm\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com/(?:reel|p|tv)|vimeo\.com)/[^\s<>\"')]+",
+    re.I,
+)
+DIRECT_VIDEO_URL_RE = re.compile(
+    r"https?://[^\s<>\"')]+\.(?:mp4|mov|mkv|webm|m4v)(?:\?[^\s<>\"')]*)?",
+    re.I,
+)
+
+
+def _extract_fallback_video_urls_from_briefs(brief_docs: list[Path], extra_text: str) -> list[str]:
+    from src.rule_parser import extract_document_text
+
+    corpus_parts = [extra_text or ""]
+    for doc in brief_docs:
+        corpus_parts.append(extract_document_text(doc))
+    corpus = "\n".join(corpus_parts)
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for pat in (DIRECT_VIDEO_URL_RE, EXTERNAL_VIDEO_URL_RE):
+        for raw in pat.findall(corpus):
+            cleaned = raw.rstrip(".,;:)]}>\"'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                urls.append(cleaned)
+    return urls
 
 
 def _is_direct_media_url(url: str) -> bool:
@@ -221,6 +251,31 @@ def unified_load_assets(
 
     if src and (Path(src).exists() or _is_google_url(src)):
         drv: DriveAssets = load_drive_assets(src, workdir, extra_text=extra_text)
+        # Fallback: if Drive/Docs brief contained only direct MP4 or TikTok/YouTube/Reels video links
+        if not drv.videos and (drv.brief_docs or extra_text):
+            fallback_urls = _extract_fallback_video_urls_from_briefs(drv.brief_docs, extra_text)
+            for idx_u, f_url in enumerate(fallback_urls[:2]):
+                ext_dir = input_dir / f"ext_vid_{idx_u}"
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    if _is_direct_media_url(f_url):
+                        out_mp4 = ext_dir / "brief_direct.mp4"
+                        subprocess.run(
+                            ["curl", "-fL", "--retry", "2", "--max-time", "90", "-o", str(out_mp4), f_url],
+                            check=True,
+                            capture_output=True,
+                        )
+                        if out_mp4.is_file() and out_mp4.stat().st_size > 16_384:
+                            drv.videos.append(out_mp4)
+                            break
+                    else:
+                        out_mp4, meta_title = _download_via_yt_dlp(f_url, ext_dir, cookies_path=cookies_path)
+                        if out_mp4.is_file() and out_mp4.stat().st_size > 16_384:
+                            drv.videos.append(out_mp4)
+                            title = meta_title or title
+                            break
+                except Exception as exc:
+                    logger.warning("Fallback external video link skipped (%s)", type(exc).__name__)
         if drv.videos:
             title = drv.videos[0].stem
         return UnifiedAssets(
@@ -230,6 +285,7 @@ def unified_load_assets(
             brief_docs=drv.brief_docs,
             logos=drv.logos,
             bgm_files=drv.bgm_files,
+            diagnostic_summary=drv.diagnostic_summary,
         )
 
     if src and _is_direct_media_url(src):

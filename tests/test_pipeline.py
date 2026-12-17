@@ -112,29 +112,52 @@ def test_rule_parser_docx_and_txt(tmp_path: Path) -> None:
 
 def test_google_docs_and_nested_url_extraction(tmp_path: Path, monkeypatch) -> None:
     import gdown
-    from src.drive_loader import _download_single_remote
+    from src.drive_loader import (
+        _classify_files,
+        _download_single_remote,
+        extract_drive_folder_id,
+        is_drive_folder_url,
+    )
 
     doc_url = "https://docs.google.com/document/d/1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A/edit?usp=drivesdk"
     assert extract_google_doc_id(doc_url) == "1EBXFV4E5EVKYSCpsxBP54QzuaR_-bC7DKhnmnBN-W1A"
-    body = f"Brief: {doc_url}\nMateri: https://drive.google.com/file/d/17WYJb78VO-thuhI/view)."
+    body = (
+        f"Brief: {doc_url}\n"
+        "Materi: https://drive.google.com/file/d/17WYJb78VO-thuhI/view).\n"
+        "Redirect: https://www.google.com/url?q=https%3A%2F%2Fdrive.google.com%2Fdrive%2Fmobile%2Ffolders%2F1MobFolder99&sa=D"
+    )
     urls = extract_drive_urls(body)
-    assert len(urls) == 2
-    assert urls[1] == "https://drive.google.com/file/d/17WYJb78VO-thuhI/view"
+    assert len(urls) == 3
+    assert urls[0] == "https://drive.google.com/drive/mobile/folders/1MobFolder99"
+    assert is_drive_folder_url(urls[0])
+    assert extract_drive_folder_id(urls[0]) == "1MobFolder99"
+    assert extract_drive_folder_id("https://drive.google.com/folderview?id=1LegacyFold77") == "1LegacyFold77"
+    assert "https://drive.google.com/file/d/17WYJb78VO-thuhI/view" in urls
 
     # Regression: gdown >= 6.x removed `remaining_ok` from `download_folder()`; ensure no TypeError.
     called_folder: dict = {}
 
-    def _fake_gdown6_folder(url=None, id=None, output=None, quiet=False, use_cookies=True, retries=0):
-        called_folder.update({"url": url, "output": output, "quiet": quiet, "use_cookies": use_cookies, "retries": retries})
+    def _fake_gdown6_folder(url=None, id=None, output=None, quiet=False, use_cookies=True, retries=0, timeout=None):
+        called_folder.update({"url": url, "id": id, "output": output, "quiet": quiet, "use_cookies": use_cookies, "retries": retries, "timeout": timeout})
         return []
 
     monkeypatch.setattr(gdown, "download_folder", _fake_gdown6_folder)
-    folder_url = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQr?usp=sharing"
+    folder_url = "https://drive.google.com/drive/mobile/folders/1AbCdEfGhIjKlMnOpQr?usp=sharing"
     _download_single_remote(folder_url, tmp_path / "dl_folder")
-    assert called_folder["url"] == folder_url
+    assert called_folder["id"] == "1AbCdEfGhIjKlMnOpQr"
     assert called_folder["quiet"] is True
     assert called_folder["use_cookies"] is False
     assert called_folder["retries"] == 2
+    assert called_folder["timeout"] == (15, 60)
+
+    # Extensionless MP4 video recovery via ftyp magic-byte sniffing
+    sniff_dir = tmp_path / "sniff"
+    sniff_dir.mkdir()
+    noext_vid = sniff_dir / "Materi Video 1"
+    noext_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20_000)
+    classified = _classify_files(sniff_dir)
+    assert len(classified.videos) == 1
+    assert classified.videos[0].suffix == ".mp4"
 
 
 def test_word_snapping_and_remap() -> None:

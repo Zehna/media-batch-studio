@@ -254,8 +254,9 @@ def run_pipeline(
                 )
                 words = _deterministic_glossary_repair(words, rules.brand_glossary)
         elif rules.mode in {"clip", "both"}:
+            diag = f" [{assets.diagnostic_summary}]" if getattr(assets, "diagnostic_summary", "") else ""
             raise FileNotFoundError(
-                "Tidak ada video sumber yang berhasil diunduh (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
+                f"Tidak ada video sumber yang berhasil diunduh{diag} (pastikan link video/folder Google Drive dibuka akses publik 'Anyone with the link')."
             )
 
         # 4. Clip Mode (1..N clips supporting Telegram v3.0 knobs)
