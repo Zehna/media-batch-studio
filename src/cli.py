@@ -18,6 +18,7 @@ from src.director import (
     proofread_transcript_and_hook,
 )
 from src.editor.broll_fetcher import fetch_and_prepare_broll
+from src.editor.brand_safety import audit_brand_safety
 from src.editor.burned_captions import detect_burned_captions_v4
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.hyperframes_builder import render_clip_dual_engine
@@ -282,6 +283,18 @@ def cmd_render(args: argparse.Namespace) -> None:
         framing_mode=cue_sheet.framing_mode,
         zoom_cues=remapped_zooms if plan.job.motion_level != "off" else [],
         scene_threshold=27.0,
+        brand_glossary=plan.rules.brand_glossary,
+    )
+    cue_sheet.layout_mode = crop_res.layout_mode
+
+    safety_pre = audit_brand_safety(
+        cut_words,
+        rules=plan.rules,
+        overlay_texts=[
+            cue_sheet.hook_banner_text,
+            cue_sheet.caption_draft,
+            *(cue_sheet.product_spec_badges or []),
+        ],
     )
 
     brolls = fetch_and_prepare_broll(remapped_brolls, stage_dir, fps=30.0) if plan.job.broll_enabled else []
@@ -327,17 +340,32 @@ def cmd_render(args: argparse.Namespace) -> None:
         split_screen=crop_res.used_split_screen,
         pipeline_mode=plan.job.pipeline_mode,
         export_editable=plan.job.export_editable,
+        sponsor_mask_boxes=crop_res.sponsor_boxes,
+        bleep_intervals=safety_pre.bleep_intervals,
     )
 
     if editable_zip and editable_zip.exists():
         shutil.copy2(editable_zip, out_dir / editable_zip.name)
 
+    safety_post = audit_brand_safety(
+        cut_words,
+        rules=plan.rules,
+        overlay_texts=[
+            cue_sheet.hook_banner_text,
+            cue_sheet.caption_draft,
+            *(cue_sheet.product_spec_badges or []),
+        ],
+        bleep_applied=bool(safety_pre.bleep_intervals),
+    )
     report = validate_clip(
         rendered_mp4,
         cue_sheet.caption_draft,
         plan.rules,
         cue_sheet=cue_sheet,
         check_loudness=True,
+        words=cut_words,
+        brand_safety_report=safety_post,
+        contact_sheet_out=out_dir / f"clip_{cue_sheet.clip_index + 1:02d}_qa_sheet.png",
     )
     report_payload = report.model_dump()
     report_payload["used_engine"] = used_engine

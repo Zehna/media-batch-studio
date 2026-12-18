@@ -1134,4 +1134,169 @@ def test_campaign_engine_v4_three_gates(tmp_path: Path, monkeypatch) -> None:
     assert qa["lint_ok"], f"HyperFrames v4 lint failed: {qa['lint_raw']}"
 
 
+def test_stream_clip_brand_qa_v2_pipeline(tmp_path: Path) -> None:
+    """Verify Stream Clip Brand QA v2: SKILL.md, Layout Classifier, ID/EN Brand Safety, Sponsor Mask, End-Card & 7-Dim QA."""
+    from src.editor.brand_safety import audit_brand_safety, detect_profanity_in_text
+    from src.editor.hyperframes_builder import build_hyperframes_project, run_hyperframes_qa
+    from src.editor.layout_classifier import (
+        classify_stream_layout,
+        compute_box_iou,
+        compute_disjoint_gameplay_box,
+        expand_webcam_box_sobel,
+    )
+    from src.validator import generate_qa_contact_sheet
+
+    # 1. SKILL.md installed inside repo
+    skill_md = PROJECT_ROOT / ".agents" / "skills" / "stream-clip-brand-qa" / "SKILL.md"
+    assert skill_md.is_file()
+    skill_txt = skill_md.read_text(encoding="utf-8")
+    assert "name: stream-clip-brand-qa" in skill_txt and "Brand Safety >= 8.0" in skill_txt
+
+    # 2. Layout Classifier: Sobel webcam expansion + disjoint gameplay ROI (zero duplicate facecam)
+    game_frame = np.full((720, 1280, 3), (28, 34, 48), dtype=np.uint8)
+    # Draw crisp corner webcam bezel at bottom-right (x=940..1260, y=460..700)
+    cv2.rectangle(game_frame, (940, 460), (1260, 700), (245, 196, 11), 3)
+    cam_box = expand_webcam_box_sobel(game_frame, (1050, 520, 90, 100))
+    gp_box = compute_disjoint_gameplay_box(1280, 720, cam_box, margin_ratio=0.01)
+    assert compute_box_iou(cam_box, gp_box) == 0.0
+    assert gp_box[2] * gp_box[3] > 0
+
+    # Static menu dead-air detection
+    menu_mp4 = tmp_path / "menu_lobby.mp4"
+    menu_png = tmp_path / "menu_frame.png"
+    cv2.imwrite(str(menu_png), game_frame)
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(menu_png),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t", "2.0", "-vf", "fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(menu_mp4),
+        ]
+    )
+    menu_cls = classify_stream_layout(menu_mp4, sample_count=4, audio_rms_mean=0.001)
+    assert menu_cls.layout_mode == "menu_dead_air" and menu_cls.is_dead_air is True
+
+    # 3. Brand Safety Gate: leetspeak/evasion + strict halal (anjing/babi) + 5s proximity
+    evasion_hits = detect_profanity_in_text("parah g0bl0k g-0-b-l-0-k a.n.j.i.n.g b4bi f*ck!", strict=True)
+    terms = {h.term for h in evasion_hits}
+    assert {"goblok", "anjing", "babi"}.issubset(terms)
+    assert detect_profanity_in_text("Sunscreen Kahf Biru ringan banget dipakai setiap hari.", strict=True) == []
+
+    kahf_rules = CampaignRules(
+        mode="clip",
+        min_duration_sec=3.0,
+        max_duration_sec=20.0,
+        required_hashtags=["#KahfOfficial"],
+        required_mentions=["@kahf"],
+        brand_glossary=["Kahf", "Sunscreen Kahf Biru"],
+        product_spec_badges=["SPF 30 PA+++", "NO WHITE CAST"],
+        campaign_summary="Campaign halal grooming Kahf Sunscreen Biru.",
+    )
+    toxic_words = [
+        WordToken(word="Pakai", start=1.0, end=1.4),
+        WordToken(word="Kahf", start=1.5, end=2.0),
+        WordToken(word="goblok", start=3.2, end=3.7),
+    ]
+    toxic_rep = audit_brand_safety(toxic_words, rules=kahf_rules, overlay_texts=["Sunscreen Kahf"])
+    assert toxic_rep.is_halal_strict is True
+    assert toxic_rep.passed is False
+    assert toxic_rep.score < 8.0
+    assert any(h.near_brand_claim for h in toxic_rep.audio_hits)
+    assert len(toxic_rep.bleep_intervals) == 1
+
+    clean_words = [
+        WordToken(word="Sunscreen", start=0.3, end=0.8),
+        WordToken(word="Kahf", start=0.9, end=1.3),
+        WordToken(word="ringan", start=1.4, end=1.9),
+    ]
+    clean_rep = audit_brand_safety(clean_words, rules=kahf_rules, overlay_texts=["Sunscreen Kahf"])
+    assert clean_rep.passed is True and clean_rep.score == 10.0
+
+    # 4. Master Render (sponsor corner mask + bleep mute + CRF 19 maxrate 8M) + Contact Sheet + 7-Dim QA
+    base_5s = tmp_path / "base_qa_5s.mp4"
+    portrait_png = tmp_path / "portrait_qa.png"
+    cv2.imwrite(str(portrait_png), np.full((1920, 1080, 3), (22, 30, 46), dtype=np.uint8))
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(portrait_png),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5.0",
+            "-t", "5.0", "-vf", "fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(base_5s),
+        ]
+    )
+    cue_qa = DirectorCueSheet(
+        clip_id="clip_qa2",
+        start_sec=0.0,
+        end_sec=5.0,
+        archetype="product_spec_commercial",
+        palette_name="skincare_navy",
+        font_pairing="modern_tech_clean",
+        hook_banner_text="SUNSCREEN KAHF BIRU ANTI LENGKET",
+        product_spec_badges=["SPF 30 PA+++", "NO WHITE CAST"],
+        end_card_cta="CEK KERANJANG KUNING",
+        layout_mode="gameplay_with_cam",
+        caption_draft="Review jujur Sunscreen Kahf Biru @kahf #KahfOfficial",
+    )
+    out_qa = tmp_path / "out_qa.mp4"
+    master_render_clip(
+        reframed_video=base_5s,
+        ass_path=None,
+        cue_sheet=cue_qa,
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path / "render_qa",
+        output_mp4=out_qa,
+        sponsor_mask_boxes=[(20, 20, 200, 90)],
+        bleep_intervals=[(0.5, 1.0)],
+    )
+    sheet_png = tmp_path / "qa_sheet.png"
+    rep = validate_clip(
+        out_qa,
+        cue_qa.caption_draft,
+        kahf_rules,
+        cue_sheet=cue_qa,
+        check_loudness=False,
+        words=clean_words,
+        brand_safety_report=clean_rep,
+        contact_sheet_out=sheet_png,
+    )
+    assert rep.passed is True
+    assert rep.client_ready is True
+    assert len(rep.qa_scores) == 7
+    assert all(v >= 7.0 for v in rep.qa_scores.values())
+    assert rep.qa_scores["brand_safety"] >= 8.0
+    assert sheet_png.is_file() and sheet_png.stat().st_size > 2000
+    assert rep.contact_sheet_path == str(sheet_png)
+
+    # Negative: failing brand safety fails client_ready
+    rep_bad = validate_clip(
+        out_qa,
+        cue_qa.caption_draft,
+        kahf_rules,
+        cue_sheet=cue_qa,
+        check_loudness=False,
+        words=toxic_words,
+        brand_safety_report=toxic_rep,
+    )
+    assert rep_bad.passed is False and rep_bad.client_ready is False
+    assert rep_bad.qa_scores["brand_safety"] < 8.0
+
+    # 5. HyperFrames 2-Second End-Card (`end-card.html`) + Lint Check
+    hf_end = tmp_path / "hf_endcard"
+    build_hyperframes_project(
+        reframed_video=base_5s,
+        cue_sheet=cue_qa,
+        words=clean_words,
+        assets_dir=ASSETS_DIR,
+        project_dir=hf_end,
+    )
+    end_comp = hf_end / "compositions" / "end-card.html"
+    assert end_comp.is_file()
+    assert "CEK KERANJANG KUNING" in end_comp.read_text(encoding="utf-8")
+    qa = run_hyperframes_qa(hf_end, timeout_sec=120)
+    assert qa["lint_ok"], f"HyperFrames end-card lint failed: {qa['lint_raw']}"
+
+
+
 

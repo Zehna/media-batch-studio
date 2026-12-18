@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -44,6 +44,8 @@ class SmartCropResult:
     output_video: Path
     used_split_screen: bool
     scene_cuts: int
+    layout_mode: str = "just_chatting_fullscreen"
+    sponsor_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
 def detect_scene_cuts(video_path: Path, threshold: float = 27.0) -> list[int]:
@@ -286,12 +288,50 @@ def _fit_letterbox_frame(frame: np.ndarray, out_w: int, out_h: int) -> np.ndarra
     return canvas
 
 
+def _render_gameplay_with_cam_frame(
+    frame: np.ndarray,
+    cam_box: tuple[int, int, int, int],
+    gameplay_box: tuple[int, int, int, int],
+    out_w: int,
+    out_h: int,
+    zoom: float = 1.0,
+) -> np.ndarray:
+    """
+    Anti-Duplication Gaming Split (Stream Clip Brand QA v2):
+    Top 32% = isolated webcam ROI (zero border bleed);
+    Bottom 68% = gameplay-only ROI strictly disjoint from webcam (+1% margin).
+    """
+    src_h, src_w = frame.shape[:2]
+    top_h = int(round(out_h * 0.32)) & ~1
+    div_h = 4
+    bot_h = out_h - top_h - div_h
+
+    cx, cy, cw, ch = cam_box
+    cam_roi = frame[max(0, cy) : min(src_h, cy + ch), max(0, cx) : min(src_w, cx + cw)]
+    if cam_roi.size == 0:
+        cam_panel = _crop_and_resize(frame, src_w * 0.5, src_h * 0.35, out_w, top_h, zoom=1.0)
+    else:
+        cam_panel = _crop_and_resize(cam_roi, cam_roi.shape[1] * 0.5, cam_roi.shape[0] * 0.44, out_w, top_h, zoom=1.0)
+
+    gx, gy, gw, gh = gameplay_box
+    gp_roi = frame[max(0, gy) : min(src_h, gy + gh), max(0, gx) : min(src_w, gx + gw)]
+    if gp_roi.size == 0:
+        gp_panel = _crop_and_resize(frame, src_w * 0.5, src_h * 0.5, out_w, bot_h, zoom=zoom)
+    else:
+        gp_panel = _crop_and_resize(gp_roi, gp_roi.shape[1] * 0.5, gp_roi.shape[0] * 0.5, out_w, bot_h, zoom=zoom)
+
+    divider = np.full((div_h, out_w, 3), 18, dtype=np.uint8)
+    return np.vstack([cam_panel, divider, gp_panel])
+
+
 def smart_reframe_video(
     input_video: Path,
     output_video: Path,
     framing_mode: FramingMode = "auto_asd",
     zoom_cues: list[ZoomCue] | None = None,
     scene_threshold: float = 27.0,
+    brand_glossary: list[str] | None = None,
+    detect_sponsors: bool = False,
 ) -> SmartCropResult:
     """
     Unified 9:16 Smart Reframer combining:
@@ -313,7 +353,26 @@ def smart_reframe_video(
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or info.height or 1080)
 
     is_static_layout = framing_mode in {"center_crop", "blur_fit", "original"}
-    cuts = [] if is_static_layout else detect_scene_cuts(input_video, threshold=scene_threshold)
+    from src.editor.layout_classifier import LayoutClassification, classify_stream_layout
+
+    layout_info = (
+        classify_stream_layout(
+            input_video,
+            sample_count=8,
+            brand_glossary=brand_glossary,
+            detect_sponsors=detect_sponsors,
+        )
+        if not is_static_layout and src_w > src_h
+        else LayoutClassification()
+    )
+    use_gaming_cam_split = (
+        framing_mode == "auto_asd"
+        and layout_info.layout_mode == "gameplay_with_cam"
+        and layout_info.cam_box is not None
+        and layout_info.gameplay_box is not None
+    )
+
+    cuts = [] if (is_static_layout or use_gaming_cam_split) else detect_scene_cuts(input_video, threshold=scene_threshold)
     cut_bounds = sorted({0, *[c for c in cuts if 0 < c < total_frames], total_frames})
     audio_rms = (
         np.ones(max(1, total_frames), dtype=np.float32)
@@ -505,6 +564,15 @@ def smart_reframe_video(
                 out_frame = _blur_fit_frame(frame, OUT_W, OUT_H)
             elif framing_mode == "original":
                 out_frame = _fit_letterbox_frame(frame, OUT_W, OUT_H)
+            elif use_gaming_cam_split and layout_info.cam_box is not None and layout_info.gameplay_box is not None:
+                out_frame = _render_gameplay_with_cam_frame(
+                    frame,
+                    layout_info.cam_box,
+                    layout_info.gameplay_box,
+                    OUT_W,
+                    OUT_H,
+                    zoom=zoom,
+                )
             elif is_split and p2 is not None:
                 top_panel = _crop_and_resize(frame, p1[0], p1[1], OUT_W, 958, zoom=1.0)
                 bot_panel = _crop_and_resize(frame, p2[0], p2[1], OUT_W, 958, zoom=1.0)
@@ -531,6 +599,8 @@ def smart_reframe_video(
 
     return SmartCropResult(
         output_video=output_video,
-        used_split_screen=any_split,
+        used_split_screen=any_split or use_gaming_cam_split,
         scene_cuts=len(cuts),
+        layout_mode=layout_info.layout_mode,
+        sponsor_boxes=layout_info.sponsor_boxes,
     )

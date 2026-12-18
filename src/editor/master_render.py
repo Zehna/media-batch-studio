@@ -306,6 +306,8 @@ def master_render_clip(
     bgm_path: Path | None = None,
     accent_hex: str = "",
     sfx_cues: list[SfxCue] | None = None,
+    sponsor_mask_boxes: list[tuple[int, int, int, int]] | None = None,
+    bleep_intervals: list[tuple[float, float]] | None = None,
 ) -> Path:
     """
     Composite final 1080x1920 @ 30fps CFR clip following Creative Direction Bible:
@@ -464,6 +466,20 @@ def master_render_clip(
     v_filters.append(",".join(grade_steps) + "[v_base];")
     cur_v = "[v_base]"
 
+    # Optional CPU-only competing sponsor corner masking via smooth FFmpeg boxblur
+    if sponsor_mask_boxes:
+        for m_i, (mx, my, mw, mh) in enumerate(sponsor_mask_boxes[:4]):
+            bx = max(0, min(OUT_W - 16, int(mx)))
+            by = max(0, min(OUT_H - 16, int(my)))
+            bw = max(16, min(OUT_W - bx, int(mw)))
+            bh = max(16, min(OUT_H - by, int(mh)))
+            v_filters.append(
+                f"{cur_v}split[sp_bg_{m_i}][sp_crop_{m_i}];"
+                f"[sp_crop_{m_i}]crop={bw}:{bh}:{bx}:{by},boxblur=10:2[sp_blur_{m_i}];"
+                f"[sp_bg_{m_i}][sp_blur_{m_i}]overlay={bx}:{by}[v_spmask_{m_i}];"
+            )
+            cur_v = f"[v_spmask_{m_i}]"
+
     # B-Roll overlays (PiP rounded 4:5 window OR Fullscreen cutaway)
     x_min = int(SAFE_ZONE_2026["x_min"])
     x_max = int(SAFE_ZONE_2026["x_max"])
@@ -595,11 +611,24 @@ def master_render_clip(
     else:
         v_filters.append(f"{cur_v}format=yuv420p[v_final];")
 
-    # --- AUDIO FILTERGRAPH (-14 LUFS + -8 to -10 dB Sidechain BGM Ducking + Micro-SFX) ---
+    # --- AUDIO FILTERGRAPH (-14 LUFS + Profanity Bleep/Mute + -8 to -10 dB Sidechain BGM Ducking) ---
     a_filters: list[str] = []
     if info.has_audio:
+        bleep_chain = ""
+        if bleep_intervals:
+            valid_bleeps = [
+                (max(0.0, float(s)), min(dur, float(e)))
+                for s, e in bleep_intervals
+                if float(e) > float(s) and float(s) < dur
+            ]
+            if valid_bleeps:
+                bleep_chain = "".join(
+                    f"volume=0:enable='between(t,{s:.3f},{e:.3f})',"
+                    for s, e in valid_bleeps[:20]
+                )
         a_filters.append(
             "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"{bleep_chain}"
             "afftdn=nf=-25,"
             "equalizer=f=6000:t=q:w=2:g=-4,"
             "loudnorm=I=-14:TP=-2.0:LRA=11[voice_norm];"
@@ -670,7 +699,11 @@ def master_render_clip(
             "-preset",
             preset,
             "-crf",
-            "20",
+            "19",
+            "-maxrate",
+            "8M",
+            "-bufsize",
+            "16M",
             "-pix_fmt",
             "yuv420p",
             "-c:a",

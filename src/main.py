@@ -19,6 +19,7 @@ from src.director import (
     transcribe_words,
 )
 from src.editor.broll_fetcher import fetch_and_prepare_broll
+from src.editor.brand_safety import audit_brand_safety
 from src.editor.burned_captions import detect_burned_captions_v4
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
 from src.editor.hyperframes_builder import render_clip_dual_engine
@@ -440,6 +441,18 @@ def run_pipeline(
                     framing_mode=cue_sheet.framing_mode,
                     zoom_cues=remapped_zooms if motion_level != "off" else [],
                     scene_threshold=27.0,
+                    brand_glossary=rules.brand_glossary,
+                )
+                cue_sheet.layout_mode = crop_res.layout_mode
+
+                safety_pre = audit_brand_safety(
+                    cut_words,
+                    rules=rules,
+                    overlay_texts=[
+                        cue_sheet.hook_banner_text,
+                        cue_sheet.caption_draft,
+                        *(cue_sheet.product_spec_badges or []),
+                    ],
                 )
 
                 brolls = fetch_and_prepare_broll(remapped_brolls, workdir, fps=30.0) if broll_enabled else []
@@ -487,6 +500,8 @@ def run_pipeline(
                     split_screen=crop_res.used_split_screen,
                     pipeline_mode=rules.mode,
                     export_editable=export_editable,
+                    sponsor_mask_boxes=crop_res.sponsor_boxes,
+                    bleep_intervals=safety_pre.bleep_intervals,
                 )
                 results["used_engine"] = used_engine
                 if editable_zip and editable_zip.exists():
@@ -502,12 +517,25 @@ def run_pipeline(
 
                 cur_stage, cur_pct = 6, 94
                 tracker.update(cur_stage, cur_pct, detail=f"Validasi & kirim klip {clip_idx + 1}/{len(cue_sheets)}...", eta_hint="Hampir selesai")
+                safety_post = audit_brand_safety(
+                    cut_words,
+                    rules=rules,
+                    overlay_texts=[
+                        cue_sheet.hook_banner_text,
+                        cue_sheet.caption_draft,
+                        *(cue_sheet.product_spec_badges or []),
+                    ],
+                    bleep_applied=bool(safety_pre.bleep_intervals),
+                )
                 report = validate_clip(
                     final_mp4,
                     cue_sheet.caption_draft,
                     rules,
                     cue_sheet=cue_sheet,
                     check_loudness=True,
+                    words=cut_words,
+                    brand_safety_report=safety_post,
+                    contact_sheet_out=stage_dir / f"{cue_sheet.clip_id}_qa_sheet.png",
                 )
                 results["clip_report"] = report.model_dump()
 

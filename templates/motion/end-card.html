@@ -1,0 +1,98 @@
+<template>
+  <style>
+    @font-face {
+      font-family: "HFHookFont";
+      src: url("assets/fonts/hook.ttf") format("truetype");
+      font-weight: 700;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "HFBodyFont";
+      src: url("assets/fonts/body.ttf") format("truetype");
+      font-weight: 600;
+      font-style: normal;
+    }
+    #root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    .end-stage {
+      position: absolute;
+      left: 120px;
+      top: 640px;
+      width: 768px;
+      display: flex;
+      justify-content: center;
+    }
+    .end-card {
+      width: 100%;
+      padding: 36px 40px;
+      border-radius: 22px;
+      background: rgba(7, 10, 18, 0.84);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      color: #FFFFFF;
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+    .end-eyebrow {
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #F59E0B;
+    }
+    .end-title {
+      font-family: "HFHookFont", "Montserrat", sans-serif;
+      font-size: 46px;
+      font-weight: 700;
+      line-height: 1.18;
+      color: #FFFFFF;
+    }
+    .end-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 32px;
+      border-radius: 999px;
+      background: #F59E0B;
+      color: #070A12;
+      font-family: "HFBodyFont", "Inter", sans-serif;
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+  </style>
+  <div id="root" data-composition-id="end-card" data-width="1080" data-height="1920">
+    <div id="end-card-wrap" class="clip end-stage" data-start="0" data-duration="__END_DUR__">
+      <div id="end-card-panel" class="end-card">
+        <div id="end-card-eyebrow" class="end-eyebrow">OFFICIAL CAMPAIGN</div>
+        <div id="end-card-title" class="end-title" data-var-text="endTitle">__END_TITLE__</div>
+        <div id="end-card-cta" class="end-cta" data-var-text="endCta">__END_CTA__</div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const vars = window.__hyperframes?.getVariables?.() || {};
+    const ctaEl = document.getElementById("end-card-cta");
+    const eyeEl = document.getElementById("end-card-eyebrow");
+    if (vars.accentColor && ctaEl) ctaEl.style.background = vars.accentColor;
+    if (vars.accentColor && eyeEl) eyeEl.style.color = vars.accentColor;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(
+      "#end-card-panel",
+      { opacity: 0, y: 28, scale: 0.96 },
+      { opacity: 1, y: 0, scale: 1.0, duration: 0.22, ease: "power3.out" },
+      0
+    );
+    window.__timelines["end-card"] = tl;
+  </script>
+</template>

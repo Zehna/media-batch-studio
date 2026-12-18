@@ -134,6 +134,8 @@ class DirectorCueSheet(BaseModel):
     motion_level: MotionLevel = "clean"
     subtitle_style: SubtitleStyleMode = "editorial"
     execution_mode: Literal["full_production", "brand_wrap_polish"] = "full_production"
+    layout_mode: str = "just_chatting_fullscreen"
+    end_card_cta: str | None = None
     has_burned_captions: bool = False
     captions_rendered: bool = True
     zoom_cues: list[ZoomCue] = Field(default_factory=list)
@@ -195,3 +197,6 @@ class PreFlightReport(BaseModel):
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
+    qa_scores: dict[str, float] = Field(default_factory=dict)
+    client_ready: bool = True
+    contact_sheet_path: str | None = None

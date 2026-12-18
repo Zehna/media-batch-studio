@@ -341,6 +341,28 @@ def build_hyperframes_project(
             f'data-width="1080" data-height="1920"></div>'
         )
 
+    # Track 7: Optional 2-Second Brand End-Card with CTA (Stream Clip Brand QA v2, Step 4)
+    if cue_sheet.end_card_cta and cue_sheet.end_card_cta.strip() and dur >= 4.5 and (tpl_dir / "end-card.html").is_file():
+        end_dur = min(2.0, max(1.2, dur * 0.28))
+        end_st = max(0.5, dur - end_dur)
+        end_title = (cue_sheet.hook_banner_text or cue_sheet.title or "OFFICIAL CAMPAIGN").strip()[:48]
+        end_cta = cue_sheet.end_card_cta.strip()[:36]
+        tpl_end = (tpl_dir / "end-card.html").read_text(encoding="utf-8")
+        (comp_dir / "end-card.html").write_text(
+            tpl_end.replace("__END_DUR__", f"{end_dur:.3f}")
+            .replace("__END_TITLE__", html.escape(end_title))
+            .replace("__END_CTA__", html.escape(end_cta)),
+            encoding="utf-8",
+        )
+        end_vars = html.escape(
+            json.dumps({"endTitle": end_title, "endCta": end_cta, "accentColor": active_accent})
+        )
+        hosts.append(
+            f'      <div id="end-card" data-composition-id="end-card" data-composition-src="compositions/end-card.html" '
+            f'data-start="{end_st:.3f}" data-duration="{end_dur:.3f}" data-track-index="7" data-track-kind="graphics" '
+            f'data-variable-values="{end_vars}" data-width="1080" data-height="1920"></div>'
+        )
+
     # Audio tracks (with mandatory id for Studio mix)
     if has_bgm:
         vol = "0.14" if info.has_audio else "0.28"
@@ -534,6 +556,8 @@ def render_clip_dual_engine(
     split_screen: bool = False,
     pipeline_mode: str = "auto",
     export_editable: bool = False,
+    sponsor_mask_boxes: list[tuple[int, int, int, int]] | None = None,
+    bleep_intervals: list[tuple[float, float]] | None = None,
 ) -> tuple[Path, str, Path | None]:
     """
     Hybrid Smart Dual-Engine Dispatcher:
@@ -650,5 +674,7 @@ def render_clip_dual_engine(
         bgm_path=bgm_path,
         accent_hex=active_accent,
         sfx_cues=sfx_cues,
+        sponsor_mask_boxes=sponsor_mask_boxes,
+        bleep_intervals=bleep_intervals,
     )
     return output_mp4, "ffmpeg", editable_zip
