@@ -471,16 +471,28 @@ def _deterministic_glossary_repair(words: list[WordToken], glossary: list[str]) 
     return repaired
 
 
+def _sanitize_brief_summary(text: str) -> str:
+    """Strip internal brief headers, URLs, tags, and directive lines before surfacing in captions/hooks."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[(?:TELEGRAM BRIEF|FILE:[^\]]+)\]", " ", text, flags=re.I)
+    cleaned = re.sub(r"https?://\S+|[@#]\S+", " ", cleaned)
+    cleaned = re.sub(
+        r"\b(?:durasi|wajib|dilarang|forbidden|banned|hindari|jangan(?:\s+sebut)?|minimal|maksimal)\b[^.\n]*",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,:;-")
+    return cleaned
+
+
 def _build_editorial_hook_fallback(rules: CampaignRules, words: list[WordToken]) -> str:
     """
     Gate 2 Golden Rule: NEVER slice first 6 raw STT tokens into Hook Banner.
     Compose a complete 5-7 word editorial hook grounded in Brief summary & glossary.
     """
-    summary = (rules.campaign_summary or "").strip()
-    cleaned_summary = re.sub(r"https?://\S+|[@#]\S+", " ", summary)
-    cleaned_summary = re.sub(r"\[(?:TELEGRAM BRIEF|FILE:[^\]]+)\]", " ", cleaned_summary)
-    cleaned_summary = re.sub(r"\b(?:durasi|wajib|dilarang|forbidden|minimal|maksimal)\b[^.\n]*", " ", cleaned_summary, flags=re.I)
-    cleaned_summary = re.sub(r"\s+", " ", cleaned_summary).strip(" .,:;-")
+    cleaned_summary = _sanitize_brief_summary(rules.campaign_summary or "")
 
     if rules.brand_glossary:
         main_brand = next((g for g in rules.brand_glossary if len(g.split()) >= 2), rules.brand_glossary[0])
@@ -694,11 +706,17 @@ def _heuristic_director(
     spec_badge = spec_badges[0] if spec_badges else None
     lower_third = (rules.required_mentions[0] if rules.required_mentions else "Editorial Note") if profile.use_lower_third else None
 
-    summary_line = " ".join(w.word for w in repaired_sub[:18]) if repaired_sub else rules.campaign_summary
-    caption_draft = _build_default_caption(summary_line or hook_banner, rules)
+    summary_line = (
+        " ".join(w.word for w in repaired_sub[:18])
+        if repaired_sub
+        else _sanitize_brief_summary(rules.campaign_summary)
+    )
+    caption_draft = _build_default_caption(summary_line or hook_banner or "Sorotan #1", rules)
+    clip_title = hook_banner.title()[:64] if hook_banner else "Sorotan #1"
 
     return DirectorCueSheet(
         clip_id="clip_01",
+        title=clip_title,
         start_sec=start_sec,
         end_sec=end_sec,
         archetype=arch_name,

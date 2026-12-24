@@ -1298,5 +1298,47 @@ def test_stream_clip_brand_qa_v2_pipeline(tmp_path: Path) -> None:
     assert qa["lint_ok"], f"HyperFrames end-card lint failed: {qa['lint_raw']}"
 
 
+def test_pyav_decode_audio_compat(tmp_path: Path) -> None:
+    """Regression: PyAV 19+ removed metadata_errors kwarg required by faster-whisper decode_audio()."""
+    from faster_whisper.audio import decode_audio
+
+    wav_path = tmp_path / "tone_1s.wav"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1.0",
+            "-ac", "1", "-ar", "16000", str(wav_path),
+        ]
+    )
+    samples = decode_audio(str(wav_path), sampling_rate=16000)
+    assert len(samples) >= 15000
 
 
+def test_heuristic_director_sanitizes_brief_caption_and_title() -> None:
+    """Regression: heuristic fallback must not leak [TELEGRAM BRIEF]/[FILE:...]/Dilarang headers or leave title blank."""
+    raw_summary = (
+        "[TELEGRAM BRIEF]\n"
+        "Wajib #edukasi @clipcloud_demo Dilarang: judol\n\n"
+        "[FILE: brief.txt]\n"
+        "Wajib #edukasi @clipcloud_demo\n"
+        "Durasi 3-15 detik.\n"
+        "Dilarang: judol, pinjol."
+    )
+    rules = CampaignRules(
+        mode="clip",
+        min_duration_sec=3.0,
+        max_duration_sec=15.0,
+        required_hashtags=["#edukasi"],
+        required_mentions=["@clipcloud_demo"],
+        forbidden_words=["judol", "pinjol"],
+        campaign_summary=raw_summary,
+    )
+    cue = _heuristic_director([], total_duration=6.0, rules=rules)
+    assert cue.title.strip() != ""
+    assert "[TELEGRAM BRIEF]" not in cue.caption_draft
+    assert "[FILE:" not in cue.caption_draft
+    assert "Dilarang" not in cue.caption_draft
+    assert "Durasi" not in cue.caption_draft
+    assert "judol" not in cue.caption_draft.lower()
+    assert "pinjol" not in cue.caption_draft.lower()
+    assert "@clipcloud_demo" in cue.caption_draft
+    assert "#edukasi" in cue.caption_draft

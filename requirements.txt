@@ -9,6 +9,7 @@ requests>=2.31.0
 
 # Transcription, CPU OCR Triage & Pro Video/Audio Editing (No PyTorch/PaddlePaddle Bloat)
 faster-whisper>=1.0.0
+av>=11,<17  # PyAV 19+ removed metadata_errors kwarg used by faster-whisper 1.2.1
 rapidocr>=3.0.0
 onnxruntime>=1.16.0
 auto-editor>=24.0.0
