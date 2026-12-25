@@ -1504,3 +1504,124 @@ def test_drive_artifact_filename_sanitization_and_presliced_segments(tmp_path: P
     assert "Notify Telegram Prepare Failed" in core_src
     assert "Notify Telegram Publish Failed" in core_src
 
+
+def test_clipcloud_v31_five_pillars(tmp_path: Path) -> None:
+    """Verify all 5 ClipCloud Studio Unified v3.1 audit blueprint pillars end-to-end."""
+    import json
+    import yaml
+    from src.editor.brand_safety import (
+        audit_brand_safety,
+        detect_profanity_in_text,
+        is_sentence_cut_incomplete,
+        judge_clip_brand_safety_llm,
+    )
+    from src.editor.layout_classifier import compute_box_iou, detect_collab_grid_2x2
+    from src.editor.smart_crop import _render_collab_grid_frame
+    from src.stt_router import GROQ_FREE_DAILY_SEC, GROQ_FREE_HOURLY_SEC, GROQ_FREE_RPD, GROQ_FREE_RPM
+    from src.validator import compute_seven_dimension_qa, compute_vertical_half_ssim
+
+    # Pillar 1: collab_grid_2x2 strips right chat column + 4 disjoint panels + SSIM anti-duplication
+    grid = np.full((720, 1280, 3), (30, 35, 48), dtype=np.uint8)
+    chat_x = 980  # 23.4% right live-chat column
+    cv2.line(grid, (chat_x, 0), (chat_x, 720), (255, 255, 255), 4)
+    cv2.line(grid, (chat_x // 2, 0), (chat_x // 2, 720), (255, 255, 255), 4)
+    cv2.line(grid, (0, 360), (chat_x, 360), (255, 255, 255), 4)
+    fake_faces = [(180, 120, 100, 120), (680, 120, 100, 120), (180, 480, 100, 120)]
+    is_grid, content_box, panels, chat_ratio = detect_collab_grid_2x2(grid, fake_faces)
+    assert is_grid is True
+    assert chat_ratio >= 0.14
+    assert content_box[2] < 1280
+    assert len(panels) == 4
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert compute_box_iou(panels[i], panels[j]) == 0.0
+    stacked = _render_collab_grid_frame(grid, panels[0], panels[2], 1080, 1920)
+    assert stacked.shape == (1920, 1080, 3)
+
+    # SSIM hard gate detects duplicated top/bottom textured frame (> 0.45)
+    dup_mp4 = tmp_path / "dup.mp4"
+    half = np.full((960, 1080, 3), (28, 34, 48), dtype=np.uint8)
+    cv2.rectangle(half, (60, 60), (480, 440), (220, 180, 90), -1)
+    cv2.circle(half, (270, 250), 90, (40, 40, 40), 6)
+    cv2.rectangle(half, (560, 80), (1020, 440), (90, 180, 220), -1)
+    cv2.rectangle(half, (80, 500), (500, 900), (190, 90, 120), -1)
+    cv2.rectangle(half, (580, 520), (1000, 890), (110, 210, 130), -1)
+    dup_img = np.vstack([half, half])
+    dup_png = tmp_path / "dup.png"
+    cv2.imwrite(str(dup_png), dup_img)
+    run_ffmpeg(
+        [
+            "-loop", "1", "-i", str(dup_png),
+            "-t", "1.0", "-vf", "fps=10,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", str(dup_mp4),
+        ]
+    )
+    assert compute_vertical_half_ssim(dup_mp4) > 0.45
+
+    # Pillar 2: Contextual Brand Safety v3 (gaming slang, adult phrases, mid-sentence cut, LLM judge heuristic)
+    hits = detect_profanity_in_text("DONGO PANGKU JING wtf fetis kopi pangku", strict=True)
+    hit_terms = {h.term for h in hits}
+    assert {"dongo", "jing", "wtf", "fetis", "kopi pangku"}.issubset(hit_terms)
+
+    incomplete_words = [WordToken(word="Nanti", start=0.1, end=0.4), WordToken(word="dia", start=0.4, end=0.7), WordToken(word="bakal...", start=0.7, end=1.0)]
+    assert is_sentence_cut_incomplete(incomplete_words) is True
+    judge = judge_clip_brand_safety_llm(
+        [WordToken(word="ngobrol", start=0.1, end=0.4), WordToken(word="kopi", start=0.5, end=0.8), WordToken(word="pangku", start=0.9, end=1.2)],
+        rules=CampaignRules(mode="clip", brand_glossary=["Kahf"], campaign_summary="Halal Kahf"),
+        overlay_texts=["BEBAS BAU KETEK PAKAI KAHF"],
+        use_llm=False,
+    )
+    assert judge["topic_safety"] is False
+    assert judge["brand_relevance"] is False
+    assert judge["passed"] is False
+
+    # Pillar 3: Deterministic 2-pass linear -14.0 LUFS (-ar 48000)
+    src_1s = tmp_path / "src_quiet.mp4"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "color=c=0x111827:s=1080x1920:r=30:d=3.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.0",
+            "-af", "volume=0.12",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", str(src_1s),
+        ]
+    )
+    out_loud = tmp_path / "mastered_v31.mp4"
+    master_render_clip(
+        reframed_video=src_1s,
+        ass_path=None,
+        cue_sheet=DirectorCueSheet(start_sec=0.0, end_sec=3.0, archetype="clean_editorial_minimal"),
+        assets_dir=ASSETS_DIR,
+        workdir=tmp_path / "w_loud",
+        output_mp4=out_loud,
+    )
+    lufs, tp = measure_loudness(out_loud)
+    assert lufs is not None and abs(lufs - (-14.0)) <= 0.8, f"Expected ~-14.0 LUFS, got {lufs}"
+    assert tp is not None and tp <= -0.9, f"Expected TP <= -1.0 dBTP, got {tp}"
+    sidecar = json.loads(out_loud.with_suffix(".loudnorm.json").read_text(encoding="utf-8"))
+    assert sidecar["normalization_type"] == "linear"
+
+    # Pillar 4: Hard-Fail Cap <= 4.9 on any critical blocker
+    scores, client_ready, final_score = compute_seven_dimension_qa(
+        errors=["Duplicate vertical feed detected"],
+        warnings=[],
+        metrics={"width": 1080, "height": 1920, "video_codec": "h264", "audio_codec": "aac", "fps": 30.0, "safe_zone_2026": True, "lufs": -14.0, "true_peak_db": -1.5},
+        cue_sheet=DirectorCueSheet(start_sec=0.0, end_sec=3.0, hook_banner_text="HOOK BAGUS"),
+        rules=CampaignRules(mode="clip"),
+        brand_safety_score=10.0,
+        critical_blockers=["duplicate_feed: SSIM=0.80 > 0.45"],
+    )
+    assert client_ready is False
+    assert final_score <= 4.9
+    assert scores["layout_integrity"] <= 2.0
+
+    # Pillar 5: uv CI setup, Groq Dec 2026 limits, and SKILL.md v3
+    assert (GROQ_FREE_RPM, GROQ_FREE_RPD, GROQ_FREE_HOURLY_SEC, GROQ_FREE_DAILY_SEC) == (10, 100, 1800, 7200)
+    core_txt = (PROJECT_ROOT / ".github" / "workflows" / "unified-core.yml").read_text(encoding="utf-8")
+    assert "astral-sh/setup-uv@v5" in core_txt
+    assert "uv pip install --system" in core_txt
+    skill_txt = (PROJECT_ROOT / ".agents" / "skills" / "stream-clip-brand-qa" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Stream Clip Brand QA v3" in skill_txt
+    assert "collab_grid_2x2" in skill_txt
+    assert "4.9" in skill_txt
+

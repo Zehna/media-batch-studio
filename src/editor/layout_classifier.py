@@ -14,7 +14,7 @@ from src.editor.burned_captions import _get_rapidocr_engine, _parse_rapidocr_out
 
 logger = logging.getLogger(__name__)
 
-LayoutMode = Literal["just_chatting_fullscreen", "gameplay_with_cam", "menu_dead_air"]
+LayoutMode = Literal["just_chatting_fullscreen", "gameplay_with_cam", "collab_grid_2x2", "menu_dead_air"]
 
 
 @dataclass
@@ -22,6 +22,9 @@ class LayoutClassification:
     layout_mode: LayoutMode = "just_chatting_fullscreen"
     cam_box: tuple[int, int, int, int] | None = None  # (x, y, w, h) in source px
     gameplay_box: tuple[int, int, int, int] | None = None  # (x, y, w, h) in source px, disjoint from cam_box
+    content_box: tuple[int, int, int, int] | None = None  # (x, y, w, h) with right live-chat/donation stripped
+    collab_panels: list[tuple[int, int, int, int]] = field(default_factory=list)  # disjoint 2x2 speaker panels
+    chat_crop_right_ratio: float = 0.0
     face_stationarity_iou: float = 0.0
     dominant_face_height_ratio: float = 0.0
     gameplay_motion_score: float = 0.0
@@ -253,6 +256,99 @@ def detect_competing_corner_sponsors(
     return masks
 
 
+def detect_right_chat_column_ratio(frame_bgr: np.ndarray) -> float:
+    """
+    Detect a vertical live-chat / donation sidebar on the right edge (x in 64%..88%) via strong
+    Sobel vertical edge peak so chat text never leaks into speaker crops.
+    """
+    h, w = frame_bgr.shape[:2]
+    if w < 320 or h < 240:
+        return 0.0
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    col_energy = gx.mean(axis=0)
+    median_e = float(np.median(col_energy)) + 1e-5
+    x_lo, x_hi = int(w * 0.64), int(w * 0.88)
+    band = col_energy[x_lo:x_hi]
+    if band.size == 0:
+        return 0.0
+    peak_off = int(np.argmax(band))
+    peak_val = float(band[peak_off])
+    if peak_val >= max(24.0, median_e * 3.0):
+        split_x = x_lo + peak_off
+        return round(float((w - split_x) / w), 3)
+    return 0.0
+
+
+def detect_collab_grid_2x2(
+    frame_bgr: np.ndarray,
+    faces: list[tuple[int, int, int, int]],
+    margin_ratio: float = 0.01,
+) -> tuple[bool, tuple[int, int, int, int], list[tuple[int, int, int, int]], float]:
+    """
+    Detect Discord/Zoom 2x2 collab grid via Sobel/Hough orthogonal divider peaks + multi-quadrant faces.
+    Strips right live-chat/donation column first and returns 4 strictly disjoint speaker panels.
+    Returns `(is_grid, content_box, panels, chat_crop_right_ratio)`.
+    """
+    h, w = frame_bgr.shape[:2]
+    if w < 320 or h < 240:
+        return False, (0, 0, w, h), [], 0.0
+
+    chat_ratio = detect_right_chat_column_ratio(frame_bgr)
+    content_w = int(round(w * (1.0 - chat_ratio))) if chat_ratio >= 0.14 else w
+    content_box = (0, 0, content_w, h)
+
+    # Consider only faces inside the non-chat content region
+    in_faces = [f for f in faces if (f[0] + f[2] * 0.5) < content_w]
+    if len(in_faces) < 2:
+        return False, content_box, [], chat_ratio
+
+    # Check quadrants occupied by faces inside content_box
+    cx_mid_est = content_w * 0.5
+    cy_mid_est = h * 0.5
+    quads = set()
+    for fx, fy, fw, fh in in_faces:
+        fcx = fx + fw * 0.5
+        fcy = fy + fh * 0.5
+        quads.add((0 if fcx < cx_mid_est else 1, 0 if fcy < cy_mid_est else 1))
+
+    # Locate crisp interior grid dividers using Sobel projections
+    roi = frame_bgr[:, :content_w]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)).mean(axis=1)
+    vx_lo, vx_hi = int(content_w * 0.36), int(content_w * 0.64)
+    hy_lo, hy_hi = int(h * 0.36), int(h * 0.64)
+    v_band = gx[vx_lo:vx_hi]
+    h_band = gy[hy_lo:hy_hi]
+    med_gx = float(np.median(gx)) + 1e-5
+    med_gy = float(np.median(gy)) + 1e-5
+
+    has_v_div = v_band.size > 0 and float(np.max(v_band)) >= max(18.0, med_gx * 2.4)
+    has_h_div = h_band.size > 0 and float(np.max(h_band)) >= max(18.0, med_gy * 2.4)
+
+    # Confirm 2x2 collab layout: either >=3 distinct quadrants, OR >=2 quadrants vertically separated + dividers
+    vertical_rows = {q[1] for q in quads}
+    is_grid = (len(quads) >= 3) or (len(quads) >= 2 and has_v_div and has_h_div) or (
+        len(vertical_rows) == 2 and has_h_div
+    )
+    if not is_grid:
+        return False, content_box, [], chat_ratio
+
+    split_x = vx_lo + int(np.argmax(v_band)) if has_v_div else content_w // 2
+    split_y = hy_lo + int(np.argmax(h_band)) if has_h_div else h // 2
+    mx = max(2, int(round(content_w * margin_ratio)))
+    my = max(2, int(round(h * margin_ratio)))
+
+    panels = [
+        (0, 0, max(16, split_x - mx), max(16, split_y - my)),                                     # top-left
+        (min(content_w - 16, split_x + mx), 0, max(16, content_w - split_x - mx), max(16, split_y - my)),  # top-right
+        (0, min(h - 16, split_y + my), max(16, split_x - mx), max(16, h - split_y - my)),         # bottom-left
+        (min(content_w - 16, split_x + mx), min(h - 16, split_y + my), max(16, content_w - split_x - mx), max(16, h - split_y - my)),  # bottom-right
+    ]
+    return True, content_box, panels, chat_ratio
+
+
 def classify_stream_layout(
     video_path: Path,
     sample_count: int = 8,
@@ -261,7 +357,8 @@ def classify_stream_layout(
     audio_rms_mean: float | None = None,
 ) -> LayoutClassification:
     """
-    CPU-only 3-way livestream layout router (Stream Clip Brand QA v2, Step 2):
+    CPU-only 4-way livestream layout router (Stream Clip Brand QA v3):
+    - `collab_grid_2x2`: Discord/Zoom 2x2 collab grid -> strip right live-chat column + 4 disjoint speaker panels.
     - `just_chatting_fullscreen`: dominant face > 12% height without stationary corner bezel -> 1-pane full 9:16.
     - `gameplay_with_cam`: stationary face box (IoU > 0.85 across >= 80% samples) -> Sobel bezel + disjoint gameplay ROI (1% margin).
     - `menu_dead_air`: near-zero gameplay absdiff (160x90) motion & low speech density -> prune candidate.
@@ -277,8 +374,12 @@ def classify_stream_layout(
         cap.release()
         return LayoutClassification()
 
-    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-    cascade = cv2.CascadeClassifier(str(cascade_path)) if cascade_path.exists() else None
+    cascade_cls = getattr(cv2, "CascadeClassifier", None)
+    cascade = None
+    if cascade_cls is not None and hasattr(cv2, "data"):
+        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if cascade_path.exists():
+            cascade = cascade_cls(str(cascade_path))
 
     indices = [
         min(total - 1, max(0, int(round(total * r))))
@@ -286,6 +387,7 @@ def classify_stream_layout(
     ]
     sampled_frames: list[np.ndarray] = []
     primary_faces: list[tuple[int, int, int, int] | None] = []
+    all_sample_faces: list[list[tuple[int, int, int, int]]] = []
 
     for f_idx in indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
@@ -294,11 +396,23 @@ def classify_stream_layout(
             continue
         sampled_frames.append(frame)
         faces = _detect_faces_downscaled(frame, cascade)
+        all_sample_faces.append(faces)
         primary_faces.append(faces[0] if faces else None)
     cap.release()
 
     if not sampled_frames:
         return LayoutClassification()
+
+    mid_frame = sampled_frames[len(sampled_frames) // 2]
+    # Collect representative multi-face union on middle sample for collab_grid_2x2 detection
+    mid_faces = all_sample_faces[len(all_sample_faces) // 2]
+    if len(mid_faces) < 2:
+        # Take the sampled frame with the richest multi-face count
+        best_i = max(range(len(all_sample_faces)), key=lambda idx: len(all_sample_faces[idx]))
+        mid_frame = sampled_frames[best_i]
+        mid_faces = all_sample_faces[best_i]
+
+    is_grid, content_box, collab_panels, chat_ratio = detect_collab_grid_2x2(mid_frame, mid_faces)
 
     valid_faces = [f for f in primary_faces if f is not None]
     presence_ratio = len(valid_faces) / max(1, len(sampled_frames))
@@ -314,7 +428,7 @@ def classify_stream_layout(
 
     # Determine whether face sits inside a corner/side webcam region on a landscape canvas
     is_corner_cam = False
-    if valid_faces and src_w > src_h:
+    if valid_faces and src_w > src_h and not is_grid:
         med_cx = float(np.median([f[0] + f[2] * 0.5 for f in valid_faces])) / src_w
         med_cy = float(np.median([f[1] + f[3] * 0.5 for f in valid_faces])) / src_h
         near_edge = (med_cx <= 0.34 or med_cx >= 0.66) and (med_cy <= 0.38 or med_cy >= 0.62)
@@ -322,18 +436,21 @@ def classify_stream_layout(
             is_corner_cam = True
 
     cam_box: tuple[int, int, int, int] | None = None
-    gameplay_box: tuple[int, int, int, int] = (0, 0, src_w, src_h)
+    gameplay_box: tuple[int, int, int, int] = content_box
     mode: LayoutMode = "just_chatting_fullscreen"
 
-    if is_corner_cam:
+    if is_grid:
+        mode = "collab_grid_2x2"
+        gameplay_box = content_box
+    elif is_corner_cam:
         med_face = (
             int(round(np.median([f[0] for f in valid_faces]))),
             int(round(np.median([f[1] for f in valid_faces]))),
             int(round(np.median([f[2] for f in valid_faces]))),
             int(round(np.median([f[3] for f in valid_faces]))),
         )
-        mid_frame = sampled_frames[len(sampled_frames) // 2]
-        cam_box = expand_webcam_box_sobel(mid_frame, med_face)
+        mid_f = sampled_frames[len(sampled_frames) // 2]
+        cam_box = expand_webcam_box_sobel(mid_f, med_face)
         gameplay_box = compute_disjoint_gameplay_box(src_w, src_h, cam_box, margin_ratio=0.01)
         mode = "gameplay_with_cam"
     elif median_h_ratio > 0.12:
@@ -370,9 +487,13 @@ def classify_stream_layout(
         layout_mode=mode,
         cam_box=cam_box,
         gameplay_box=gameplay_box,
+        content_box=content_box,
+        collab_panels=collab_panels,
+        chat_crop_right_ratio=chat_ratio,
         face_stationarity_iou=round(stationarity_iou, 3),
         dominant_face_height_ratio=round(median_h_ratio, 3),
         gameplay_motion_score=round(motion_score, 3),
         is_dead_air=is_dead_air,
         sponsor_boxes=sponsors,
     )
+

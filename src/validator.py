@@ -120,6 +120,60 @@ def generate_qa_contact_sheet(video_path: Path, out_png: Path) -> Path | None:
     return out_png if out_png.exists() else None
 
 
+def compute_vertical_half_ssim(video_path: Path, sample_count: int = 4) -> float:
+    """
+    Compute mean structural similarity (SSIM) between the top half and bottom half
+    of sampled 9:16 frames (Hard Gate Anti-Duplication: SSIM > 0.45 -> HARD FAIL).
+    """
+    if not video_path.exists():
+        return 0.0
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(video_path))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total < 2:
+        cap.release()
+        return 0.0
+
+    indices = [
+        min(total - 1, max(0, int(round(total * r))))
+        for r in np.linspace(0.15, 0.85, max(2, sample_count))
+    ]
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    vals: list[float] = []
+    for f_idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        mid = h // 2
+        if mid < 32 or w < 32:
+            continue
+        top = cv2.resize(gray[:mid, :], (160, 144), interpolation=cv2.INTER_AREA).astype(np.float64)
+        bot = cv2.resize(gray[mid : mid * 2, :], (160, 144), interpolation=cv2.INTER_AREA).astype(np.float64)
+        # Require real visual structure/edges on BOTH halves so blank/vignette frames never false-trigger
+        edge_top = float(np.mean(np.abs(cv2.Sobel(top, cv2.CV_64F, 1, 0, ksize=3))) + np.mean(np.abs(cv2.Sobel(top, cv2.CV_64F, 0, 1, ksize=3))))
+        edge_bot = float(np.mean(np.abs(cv2.Sobel(bot, cv2.CV_64F, 1, 0, ksize=3))) + np.mean(np.abs(cv2.Sobel(bot, cv2.CV_64F, 0, 1, ksize=3))))
+        if edge_top < 8.0 or edge_bot < 8.0:
+            continue
+        mu_x = cv2.GaussianBlur(top, (11, 11), 1.5)
+        mu_y = cv2.GaussianBlur(bot, (11, 11), 1.5)
+        mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
+        sig_x2 = cv2.GaussianBlur(top * top, (11, 11), 1.5) - mu_x2
+        sig_y2 = cv2.GaussianBlur(bot * bot, (11, 11), 1.5) - mu_y2
+        sig_xy = cv2.GaussianBlur(top * bot, (11, 11), 1.5) - mu_xy
+        num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
+        ssim_map = num / np.maximum(den, 1e-6)
+        vals.append(float(np.mean(ssim_map)))
+    cap.release()
+    return round(max(vals), 3) if vals else 0.0
+
+
 def compute_seven_dimension_qa(
     *,
     errors: list[str],
@@ -128,10 +182,12 @@ def compute_seven_dimension_qa(
     cue_sheet: DirectorCueSheet | None,
     rules: CampaignRules,
     brand_safety_score: float,
-) -> tuple[dict[str, float], bool]:
+    critical_blockers: list[str] | None = None,
+) -> tuple[dict[str, float], bool, float]:
     """
-    Score 0-10 across 7 commercial QA dimensions (Stream Clip Brand QA v2, Step 5):
-    Client-ready threshold: every dimension >= 7.0 AND brand_safety >= 8.0.
+    Score 0-10 across 7 commercial QA dimensions (Stream Clip Brand QA v3):
+    - Client-ready threshold: zero critical blockers, every dimension >= 7.0, brand_safety >= 8.0.
+    - Hard-Fail Cap: if ANY critical blocker is active, aggregate `final_score` is capped at <= 4.9.
     """
     # 1. Audio Loudness
     audio_score = 9.2
@@ -139,17 +195,19 @@ def compute_seven_dimension_qa(
     tp = metrics.get("true_peak_db")
     if isinstance(lufs, (int, float)):
         dev = abs(float(lufs) - (-14.0))
-        if dev > 4.5:
-            audio_score -= 3.5
-        elif dev > 2.5:
-            audio_score -= 1.8
+        if dev > 3.0:
+            audio_score -= 3.8
+        elif dev > 1.5:
+            audio_score -= 2.2
         elif dev > 1.0:
-            audio_score -= 0.7
+            audio_score -= 1.5
+        elif dev > 0.5:
+            audio_score -= 0.4
     if isinstance(tp, (int, float)):
         if float(tp) > -0.5:
             audio_score -= 3.5
         elif float(tp) > -1.0:
-            audio_score -= 1.0
+            audio_score -= 1.2
     if metrics.get("audio_codec") != "aac":
         audio_score -= 4.0
 
@@ -175,6 +233,8 @@ def compute_seven_dimension_qa(
             hook_score -= 1.5
         if cue_sheet.layout_mode == "menu_dead_air":
             hook_score -= 3.5
+    if critical_blockers and any("mid-sentence" in b for b in critical_blockers):
+        hook_score -= 4.0
 
     # 4. Typography and Captions
     typo_score = 9.2
@@ -184,6 +244,8 @@ def compute_seven_dimension_qa(
         typo_score -= 5.0
     if any("overflow Safe Zone" in e for e in errors):
         typo_score -= 3.0
+    if critical_blockers and any("missing_captions" in b for b in critical_blockers):
+        typo_score -= 4.5
 
     # 5. Layout Integrity
     layout_score = 9.3
@@ -191,6 +253,8 @@ def compute_seven_dimension_qa(
         layout_score -= 3.5
     if not metrics.get("safe_zone_2026", True):
         layout_score -= 2.5
+    if critical_blockers and any("duplicate_feed" in b for b in critical_blockers):
+        layout_score = min(layout_score, 2.0)
 
     # 6. Brand Relevance
     rel_score = 9.4
@@ -215,12 +279,20 @@ def compute_seven_dimension_qa(
         "brand_relevance": round(max(0.0, min(10.0, rel_score)), 2),
         "brand_safety": round(max(0.0, min(10.0, safety_score)), 2),
     }
+    avg_score = round(sum(scores.values()) / max(1, len(scores)), 2)
+    has_blockers = bool(critical_blockers)
+    if has_blockers:
+        final_score = round(min(4.9, avg_score), 2)
+    else:
+        final_score = avg_score
+
     client_ready = (
-        len(errors) == 0
+        not has_blockers
+        and len(errors) == 0
         and all(v >= 7.0 for v in scores.values())
         and scores["brand_safety"] >= 8.0
     )
-    return scores, client_ready
+    return scores, client_ready, final_score
 
 
 def validate_clip(
@@ -302,16 +374,63 @@ def validate_clip(
             f"Clip duration {info.duration:.1f}s exceeds max {rules.max_duration_sec:.1f}s"
         )
 
+    critical_blockers: list[str] = []
+    norm_type = ""
+    sidecar = video_path.with_suffix(".loudnorm.json")
+    if sidecar.is_file():
+        try:
+            import json as _json
+
+            norm_type = str(_json.loads(sidecar.read_text(encoding="utf-8")).get("normalization_type") or "")
+        except Exception:
+            norm_type = ""
+    if norm_type:
+        metrics["normalization_type"] = norm_type
+        if norm_type not in {"linear", "silence"}:
+            warnings.append(f"Pass 2 loudnorm normalization_type='{norm_type}' (expected 'linear')")
+
     if check_loudness and info.has_audio:
         lufs, tp = measure_loudness(video_path)
         if lufs is not None:
             metrics["lufs"] = round(lufs, 2)
-            if lufs > -11.5 or lufs < -18.5:
-                warnings.append(f"Integrated loudness {lufs:.1f} LUFS outside ideal -14 LUFS window")
+            dev = abs(lufs - (-14.0))
+            if dev > 1.0:
+                msg = f"Integrated loudness {lufs:.2f} LUFS outside -14.0 ± 1.0 LUFS"
+                errors.append(msg)
+                critical_blockers.append(f"audio_loudness_out_of_range: {msg}")
+            elif dev > 0.5:
+                warnings.append(f"Integrated loudness {lufs:.2f} LUFS slightly outside -14.0 ± 0.5 LUFS")
         if tp is not None:
             metrics["true_peak_db"] = round(tp, 2)
+            if tp > -1.0:
+                warnings.append(f"True Peak {tp:.2f} dBTP exceeds strict -1.0 dBTP ceiling")
             if tp > -0.5:
-                errors.append(f"True Peak {tp:.2f} dBTP exceeds safety limit (-0.5 dBTP)")
+                msg = f"True Peak {tp:.2f} dBTP exceeds safety limit (-0.5 dBTP)"
+                errors.append(msg)
+                critical_blockers.append(f"true_peak_exceeded: {msg}")
+
+    # Hard Gate Anti-Duplication (SSIM top vs bottom half > 0.45 on split/collab/cam layouts)
+    if cue_sheet is not None and (
+        cue_sheet.layout_mode in {"collab_grid_2x2", "gameplay_with_cam"}
+        or cue_sheet.framing_mode == "split_screen"
+    ):
+        half_ssim = compute_vertical_half_ssim(video_path)
+        metrics["vertical_half_ssim"] = half_ssim
+        if half_ssim > 0.45:
+            msg = f"Duplicate vertical feed detected (top/bottom SSIM={half_ssim:.3f} > 0.45)"
+            errors.append(msg)
+            critical_blockers.append(f"duplicate_feed: {msg}")
+
+    # Mandatory captions gate when speech exists and source has no burned-in captions
+    if (
+        cue_sheet is not None
+        and bool(words)
+        and not cue_sheet.has_burned_captions
+        and not cue_sheet.captions_rendered
+    ):
+        msg = "Missing conversation captions on speech clip without burned-in subtitles"
+        errors.append(msg)
+        critical_blockers.append(f"missing_captions: {msg}")
 
     combined_text = caption_text
     if cue_sheet:
@@ -336,8 +455,9 @@ def validate_clip(
 
     for bad in _find_forbidden(combined_text, rules.forbidden_words):
         errors.append(f"Forbidden word detected: {bad}")
+        critical_blockers.append(f"forbidden_word: {bad}")
 
-    # Stage 3 Brand Safety Gate (ID/EN strict badwords + 5s proximity + halal check)
+    # Stage 3 Brand Safety Gate (ID/EN strict badwords + 5s proximity + halal + phrase check)
     safety = brand_safety_report
     if safety is None:
         from src.editor.brand_safety import audit_brand_safety
@@ -358,9 +478,18 @@ def validate_clip(
     if not safety.passed:
         for reason in safety.reasons[:4]:
             errors.append(f"Brand Safety Violation: {reason}")
+        critical_blockers.append("brand_safety_violation")
     elif safety.reasons:
         for reason in safety.reasons[:3]:
             warnings.append(f"Brand Safety Notice: {reason}")
+
+    if not getattr(safety, "narrative_complete", True):
+        critical_blockers.append("mid-sentence_cut: Clip ends mid-sentence without payoff")
+    if getattr(safety, "sponsor_banner_hits", None):
+        hits_str = ", ".join(safety.sponsor_banner_hits[:3])
+        msg = f"Unmasked competing sponsor banner detected: {hits_str}"
+        errors.append(msg)
+        critical_blockers.append(f"sponsor_banner_leaked: {hits_str}")
 
     sheet_path: str | None = None
     if contact_sheet_out is not None:
@@ -368,22 +497,27 @@ def validate_clip(
         if made is not None:
             sheet_path = str(made)
 
-    qa_scores, client_ready = compute_seven_dimension_qa(
+    qa_scores, client_ready, final_score = compute_seven_dimension_qa(
         errors=errors,
         warnings=warnings,
         metrics=metrics,
         cue_sheet=cue_sheet,
         rules=rules,
         brand_safety_score=safety.score,
+        critical_blockers=critical_blockers,
     )
     metrics["client_ready"] = client_ready
+    metrics["final_score"] = final_score
 
     return PreFlightReport(
-        passed=len(errors) == 0,
+        passed=len(errors) == 0 and not critical_blockers,
         errors=errors,
         warnings=warnings,
         metrics=metrics,
         qa_scores=qa_scores,
+        final_score=final_score,
+        critical_blockers=critical_blockers,
+        normalization_type=norm_type,
         client_ready=client_ready,
         contact_sheet_path=sheet_path,
     )

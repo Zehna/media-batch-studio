@@ -388,28 +388,51 @@ def cmd_render(args: argparse.Namespace) -> None:
 
     if plan.job.dead_air_cut and not has_burned_caps:
         cut_res = cut_dead_air(raw_seg, cut_seg, margin_sec=0.15, audio_threshold=0.04)
-        remapped_zooms, remapped_brolls, remapped_sfx = _remap_clip_cues(
-            cue_sheet, cut_res.kept_intervals
-        )
+        kept_intervals = cut_res.kept_intervals
+        remapped_zooms, remapped_brolls, remapped_sfx = _remap_clip_cues(cue_sheet, kept_intervals)
     else:
         shutil.copy2(raw_seg, cut_seg)
-        remapped_zooms, remapped_brolls, remapped_sfx = _remap_clip_cues(
-            cue_sheet, [(0.0, seg_dur)]
-        )
+        kept_intervals = [(0.0, seg_dur)]
+        remapped_zooms, remapped_brolls, remapped_sfx = _remap_clip_cues(cue_sheet, kept_intervals)
 
     cut_info = probe_media(cut_seg)
-    cut_words = (
-        transcribe_audio_smart(
-            cut_seg,
-            language=plan.job.language,
-            total_duration=cut_info.duration,
-            workdir=stage_dir,
-            prefer_local_precision=True,
-            brand_glossary=plan.rules.brand_glossary,
+    fps_snap = max(1.0, float(cut_info.fps or 30.0))
+
+    # Pillar 5: Eliminate redundant Stage 2 Re-STT via <50ms piecewise-linear frame-snapped remapping
+    from src.editor.silence_cut import remap_timestamp
+
+    remapped_words = []
+    for tok in plan.words:
+        if cue_sheet.start_sec - 0.15 <= tok.start <= cue_sheet.end_sec + 0.15:
+            rel_s = max(0.0, tok.start - cue_sheet.start_sec)
+            rel_e = max(rel_s + 0.05, tok.end - cue_sheet.start_sec)
+            ms = remap_timestamp(rel_s, kept_intervals)
+            me = remap_timestamp(rel_e, kept_intervals)
+            if ms is not None and me is not None and me > ms:
+                # Snap to frame boundary to prevent 200-500ms cumulative drift
+                snapped_s = round(round(ms * fps_snap) / fps_snap, 3)
+                snapped_e = round(max(snapped_s + 0.05, round(me * fps_snap) / fps_snap), 3)
+                if snapped_s < cut_info.duration:
+                    remapped_words.append(
+                        tok.model_copy(update={"start": snapped_s, "end": min(cut_info.duration, snapped_e)})
+                    )
+
+    if len(remapped_words) >= 3:
+        cut_words = remapped_words
+    else:
+        cut_words = (
+            transcribe_audio_smart(
+                cut_seg,
+                language=plan.job.language,
+                total_duration=cut_info.duration,
+                workdir=stage_dir,
+                prefer_local_precision=True,
+                brand_glossary=plan.rules.brand_glossary,
+            )
+            if cut_info.has_audio
+            else []
         )
-        if cut_info.has_audio
-        else []
-    )
+
     if cut_words:
         cut_words, proof_hook, proof_badges = proofread_transcript_and_hook(cut_words, plan.rules)
         if plan.job.typo_fixes:
@@ -434,6 +457,14 @@ def cmd_render(args: argparse.Namespace) -> None:
     )
     cue_sheet.layout_mode = crop_res.layout_mode
 
+    # Pillar 2: Temporal OCR scan for animated/moving competitor banners (top/bottom/right bands)
+    from src.editor.brand_safety import scan_temporal_sponsor_banners
+
+    banner_boxes, banner_hits = scan_temporal_sponsor_banners(
+        cut_seg, brand_glossary=plan.rules.brand_glossary, sample_fps=1.0, max_samples=10
+    )
+    all_sponsor_masks = list(crop_res.sponsor_boxes or []) + list(banner_boxes or [])
+
     safety_pre = audit_brand_safety(
         cut_words,
         rules=plan.rules,
@@ -443,6 +474,8 @@ def cmd_render(args: argparse.Namespace) -> None:
             *(cue_sheet.product_spec_badges or []),
         ],
     )
+    if banner_hits:
+        safety_pre.sponsor_banner_hits = banner_hits
 
     brolls = fetch_and_prepare_broll(remapped_brolls, stage_dir, fps=30.0) if plan.job.broll_enabled else []
     archetype = get_archetype(cue_sheet.archetype)
@@ -489,8 +522,9 @@ def cmd_render(args: argparse.Namespace) -> None:
         split_screen=crop_res.used_split_screen,
         pipeline_mode=plan.job.pipeline_mode,
         export_editable=plan.job.export_editable,
-        sponsor_mask_boxes=crop_res.sponsor_boxes,
+        sponsor_mask_boxes=all_sponsor_masks,
         bleep_intervals=safety_pre.bleep_intervals,
+        upper_face_bottom_ratio=crop_res.upper_face_bottom_ratio,
     )
 
     if editable_zip and editable_zip.exists():
@@ -504,8 +538,13 @@ def cmd_render(args: argparse.Namespace) -> None:
             cue_sheet.caption_draft,
             *(cue_sheet.product_spec_badges or []),
         ],
+        video_path=cut_seg if cue_sheet.layout_mode in {"collab_grid_2x2", "gameplay_with_cam"} else None,
+        scan_chat=(cue_sheet.layout_mode in {"collab_grid_2x2", "gameplay_with_cam"}),
         bleep_applied=bool(safety_pre.bleep_intervals),
     )
+    if banner_hits and not all_sponsor_masks:
+        safety_post.sponsor_banner_hits = banner_hits
+
     report = validate_clip(
         rendered_mp4,
         cue_sheet.caption_draft,
@@ -569,26 +608,28 @@ def cmd_package(args: argparse.Namespace) -> None:
         json.dumps(summary_data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    cap_lines = [f"ClipCloud Studio Unified v3.0 — {title}", ""]
+    cap_lines = [f"ClipCloud Studio Unified v3.1 — {title}", ""]
     md_lines = [
-        f"## ClipCloud Studio Unified: {title}",
+        f"## ClipCloud Studio Unified v3.1: {title}",
         f"- **Mode:** `{job.get('pipeline_mode', 'clip')}` | **Engine:** `{job.get('render_engine', 'auto')}`",
         f"- **Output:** {len(mp4s)} MP4 clip(s)",
         "",
-        "| # | Skor | Engine | QA | Archetype | Judul | Hook |",
+        "| # | QA Score | Engine | Status | Archetype | Judul | Hook |",
         "|---:|:---:|:---:|:---:|---|---|---|",
     ]
     for c in clips:
         idx = int(c.get("clip_index", 0))
         rep = reports.get(idx, {})
-        passed = "✅ PASS" if rep.get("passed", True) else "⚠️ WARN"
+        has_blockers = bool(rep.get("critical_blockers"))
+        passed = "✅ PASS" if rep.get("passed", True) and not has_blockers else ("❌ FAIL" if has_blockers else "⚠️ WARN")
+        score_disp = f"{float(rep['final_score']):.1f}/10" if isinstance(rep.get("final_score"), (int, float)) and rep.get("final_score") > 0 else f"{c.get('viral_score', 80)}"
         eng = rep.get("used_engine", job.get("render_engine", "ffmpeg"))
         cap_lines.append(f"=== Klip #{idx + 1}: {c.get('title', 'Clip')} ===")
         cap_lines.append(f"Hook: {c.get('hook_banner_text', '')}")
         cap_lines.append(c.get("caption_draft", ""))
         cap_lines.append("")
         md_lines.append(
-            f"| {idx + 1} | {c.get('viral_score', 80)} | `{eng}` | {passed} | `{c.get('archetype', '-')}` | {c.get('title', '-')} | {c.get('hook_banner_text', '-')} |"
+            f"| {idx + 1} | {score_disp} | `{eng}` | {passed} | `{c.get('archetype', '-')}` | {c.get('title', '-')} | {c.get('hook_banner_text', '-')} |"
         )
 
     (out_dir / "captions.txt").write_text("\n".join(cap_lines), encoding="utf-8")

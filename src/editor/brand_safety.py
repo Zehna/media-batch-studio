@@ -18,11 +18,14 @@ logger = logging.getLogger(__name__)
 # Explicitly retains `anjing` & `babi` (omitted from default lists) for conservative/halal brand safety.
 HEAVY_BADWORDS: frozenset[str] = frozenset(
     {
-        "anjing", "anjg", "ajg", "anjng", "babi", "bangsat", "bgst", "bajingan",
+        "anjing", "anjg", "ajg", "anjng", "jing", "babi", "bangsat", "bgst", "bajingan",
         "kontol", "kntl", "memek", "mmk", "ngentot", "ngtd", "entot", "jancok",
         "jancuk", "dancok", "pantek", "puki", "pukimak", "kimak", "lonte", "perek",
         "pepek", "pelacur", "kampang", "keparat", "brengsek", "asu", "taik",
-        "goblok", "gblk", "tolol", "fuck", "fucking", "fucker", "motherfucker",
+        "goblok", "gblk", "tolol", "dongo", "fetis", "fetish", "bokep", "mesum",
+        "sange", "coli", "colmek", "ngaceng", "bugil", "telanjang", "porn", "porno",
+        "judol", "judi", "togel", "casino", "maxwin", "gacor", "slot",
+        "fuck", "fucking", "fucker", "motherfucker",
         "shit", "bullshit", "bitch", "asshole", "bastard", "dick", "pussy", "cunt",
         "stfu", "wtf",
     }
@@ -32,6 +35,27 @@ MILD_BADWORDS: frozenset[str] = frozenset(
     {
         "anjir", "anjay", "bego", "bacot", "bacod", "tai", "cuk", "cok",
         "setan", "iblis", "sialan", "kampret", "damn", "crap", "noob", "goblog",
+        "pangku", "seks", "sex", "pinjol",
+    }
+)
+
+ADULT_OR_GAMBLING_PHRASES: tuple[str, ...] = (
+    "kopi pangku", "warung pangku", "pangku jing", "top up termurah",
+    "depo kecil", "slot gacor", "situs gacor", "link gacor", "bonus deposit",
+    "open bo", "vcs", "cewek panggilan",
+)
+
+COMPETITOR_BANNER_HINTS: tuple[str, ...] = (
+    "ourastore", "top up", "topup", "termurah", "deposit", "withdraw",
+    "slot", "gacor", "maxwin", "bonus", "joki", "voucher",
+)
+
+INCOMPLETE_TRAILING_WORDS: frozenset[str] = frozenset(
+    {
+        "yang", "dan", "atau", "tapi", "tetapi", "karena", "kalau", "jika",
+        "bakal", "akan", "mau", "bisa", "harus", "sedang", "untuk", "dengan",
+        "dari", "ke", "di", "nah", "terus", "lalu", "jadi", "bahwa", "supaya",
+        "the", "and", "or", "but", "because", "with", "that", "to", "of", "for",
     }
 )
 
@@ -75,6 +99,10 @@ class BrandSafetyReport:
     chat_hits: list[ProfanityHit] = field(default_factory=list)
     overlay_hits: list[ProfanityHit] = field(default_factory=list)
     bleep_intervals: list[tuple[float, float]] = field(default_factory=list)
+    sponsor_banner_hits: list[str] = field(default_factory=list)
+    topic_safety_ok: bool = True
+    brand_relevance_ok: bool = True
+    narrative_complete: bool = True
     reasons: list[str] = field(default_factory=list)
 
 
@@ -115,11 +143,16 @@ def detect_profanity_in_text(
     strict: bool = True,
 ) -> list[ProfanityHit]:
     """
-    Scan text for ID/EN profanity including leetspeak & separator evasion (e.g. 'g-0-b-l-0-k', 'a.n.j.i.n.g').
+    Scan text for ID/EN profanity including leetspeak & separator evasion (e.g. 'g-0-b-l-0-k', 'a.n.j.i.n.g')
+    plus sensitive adult/gambling phrases (e.g. 'kopi pangku', 'top up termurah').
     """
     if not text or not text.strip():
         return []
     hits: list[ProfanityHit] = []
+    lower_flat = re.sub(r"\s+", " ", text.lower())
+    for phrase in ADULT_OR_GAMBLING_PHRASES:
+        if phrase in lower_flat:
+            hits.append(ProfanityHit(term=phrase, matched_text=phrase, severity="heavy", source=source))
 
     # Collapse single-letter spaced evasions ("a n j i n g") without merging distinct punctuated words
     de_spaced = re.sub(
@@ -250,10 +283,25 @@ def audit_brand_safety(
         else []
     )
 
+    # Phrase-level check across full transcript for multi-word adult/gambling context (e.g. "kopi pangku")
+    full_transcript = " ".join(w.word for w in words).strip()
+    phrase_lower = re.sub(r"\s+", " ", full_transcript.lower())
+    for phrase in ADULT_OR_GAMBLING_PHRASES:
+        if phrase in phrase_lower:
+            audio_hits.append(
+                ProfanityHit(term=phrase, matched_text=phrase, severity="heavy", source="audio", near_brand_claim=bool(brand_times))
+            )
+
     score = 10.0
     reasons: list[str] = []
+    topic_safety_ok = True
+    narrative_complete = not is_sentence_cut_incomplete(words) if words else True
+    if not narrative_complete:
+        reasons.append("Clip ends mid-sentence without narrative payoff")
 
     for h in audio_hits:
+        if h.term in ADULT_OR_GAMBLING_PHRASES:
+            topic_safety_ok = False
         if bleep_applied and not halal_strict and not h.near_brand_claim:
             score -= 0.8 if h.severity == "heavy" else 0.4
             continue
@@ -278,8 +326,8 @@ def audit_brand_safety(
 
     score = round(max(0.0, min(10.0, score)), 2)
 
-    passed = score >= 8.0
-    if halal_strict and ((audio_hits and not bleep_applied) or chat_hits or overlay_hits):
+    passed = score >= 8.0 and topic_safety_ok
+    if halal_strict and ((audio_hits and not bleep_applied) or chat_hits or overlay_hits or not topic_safety_ok):
         passed = False
         score = min(score, 6.5)
 
@@ -291,5 +339,186 @@ def audit_brand_safety(
         chat_hits=chat_hits,
         overlay_hits=overlay_hits,
         bleep_intervals=bleep_intervals,
+        topic_safety_ok=topic_safety_ok,
+        brand_relevance_ok=True,
+        narrative_complete=narrative_complete,
         reasons=reasons,
     )
+
+
+def is_sentence_cut_incomplete(words: list[WordToken]) -> bool:
+    """Detect clips cut abruptly mid-sentence (trailing ellipsis or dangling conjunction/verb)."""
+    if not words:
+        return False
+    last_raw = (words[-1].word or "").strip()
+    if last_raw.endswith(("...", "…", "-", ",")):
+        return True
+    cleaned = re.sub(r"[^a-zA-Z]", "", last_raw).lower()
+    if cleaned in INCOMPLETE_TRAILING_WORDS:
+        return True
+    return False
+
+
+def scan_temporal_sponsor_banners(
+    video_path: Path,
+    brand_glossary: list[str] | None = None,
+    sample_fps: float = 1.0,
+    max_samples: int = 12,
+    confidence_threshold: float = 0.65,
+) -> tuple[list[tuple[int, int, int, int]], list[str]]:
+    """
+    Temporal RapidOCR scan (1-2 fps) on top, bottom, and right edge bands to catch
+    animated/moving third-party sponsor banners (e.g. OURASTORE, TOP UP TERMURAH).
+    Returns `(mask_boxes, hit_texts)`.
+    """
+    engine = _get_rapidocr_engine()
+    if engine is None or not video_path.exists():
+        return [], []
+
+    cap = cv2.VideoCapture(str(video_path))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if total < 2 or src_w < 200 or src_h < 200:
+        cap.release()
+        return [], []
+
+    own_terms = {
+        tok.lower()
+        for phrase in (brand_glossary or [])
+        for tok in re.findall(r"[A-Za-z0-9]{3,}", phrase)
+    }
+
+    step = max(1, int(round(fps / max(0.5, sample_fps))))
+    indices = list(range(0, total, step))[:max_samples]
+    if len(indices) < 2:
+        indices = [0, total - 1]
+
+    bands = [
+        ("top", 0, 0, src_w, int(src_h * 0.14)),
+        ("bottom", 0, int(src_h * 0.86), src_w, src_h),
+        ("right", int(src_w * 0.74), int(src_h * 0.14), src_w, int(src_h * 0.86)),
+    ]
+    hit_bands: set[str] = set()
+    hit_texts: list[str] = []
+
+    for f_idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        for bname, x0, y0, x1, y1 in bands:
+            crop = frame[y0:y1, x0:x1]
+            if crop.size == 0:
+                continue
+            try:
+                pairs = _parse_rapidocr_output(engine(crop))
+            except Exception:
+                pairs = []
+            for txt, score in pairs:
+                if score < confidence_threshold:
+                    continue
+                low = txt.lower()
+                if any(term in low for term in own_terms):
+                    continue
+                is_competitor = any(hint in low for hint in COMPETITOR_BANNER_HINTS) or bool(
+                    re.search(r"\b[a-z0-9]{3,}\.(?:com|id|net|store|shop|gg)\b", low)
+                )
+                if is_competitor:
+                    hit_bands.add(bname)
+                    if txt not in hit_texts:
+                        hit_texts.append(txt[:60])
+                    break
+    cap.release()
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for bname, x0, y0, x1, y1 in bands:
+        if bname in hit_bands:
+            boxes.append((x0, y0, x1 - x0, y1 - y0))
+    return boxes, hit_texts
+
+
+def judge_clip_brand_safety_llm(
+    transcript_words: list[WordToken],
+    rules: CampaignRules | None = None,
+    overlay_texts: list[str] | None = None,
+    use_llm: bool = True,
+) -> dict[str, object]:
+    """
+    Tier 2 Contextual Brand Safety Judge (IndoSafety + netifier rubric).
+    Evaluates `topic_safety`, `brand_relevance`, and `narrative_completeness` before Stage 2 render.
+    Falls back to deterministic Indonesian/English heuristics when no LLM key is configured.
+    """
+    transcript = " ".join(w.word for w in transcript_words).strip()
+    overlays = " | ".join(t for t in (overlay_texts or []) if t).strip()
+    lower_all = re.sub(r"\s+", " ", f"{transcript} {overlays}".lower())
+
+    topic_ok = not any(p in lower_all for p in ADULT_OR_GAMBLING_PHRASES)
+    incomplete = is_sentence_cut_incomplete(transcript_words)
+    reasons: list[str] = []
+    if not topic_ok:
+        reasons.append("Sensitive adult/gambling topic detected in clip context")
+    if incomplete:
+        reasons.append("Clip appears cut mid-sentence without payoff")
+
+    brand_ok = True
+    if rules and rules.brand_glossary and overlay_texts:
+        # Check if brand/product claim is plastered onto totally unrelated vulgar context
+        if not topic_ok and any(g.lower() in overlays.lower() for g in rules.brand_glossary):
+            brand_ok = False
+            reasons.append("Brand claim overlaid onto unsafe/unrelated topic context")
+
+    result = {
+        "topic_safety": topic_ok,
+        "brand_relevance": brand_ok,
+        "narrative_completeness": not incomplete,
+        "passed": topic_ok and brand_ok and (not incomplete),
+        "reasons": reasons,
+        "source": "heuristic",
+    }
+
+    if not use_llm or not transcript:
+        return result
+
+    try:
+        from pydantic import BaseModel, Field
+        from plugins.ai.router import generate_structured_with_cascade
+
+        class _JudgeOutput(BaseModel):
+            topic_safety: bool = True
+            brand_relevance: bool = True
+            narrative_completeness: bool = True
+            reasons: list[str] = Field(default_factory=list)
+
+        brand_desc = ", ".join(rules.brand_glossary) if (rules and rules.brand_glossary) else "general safe brand"
+        halal_note = "WAJIB ketat halal/konservatif (tolak topik dewasa, mesum, judi, atau sindiran seksual implisit seperti kopi pangku)." if is_halal_conservative_brand(rules) else ""
+        prompt = (
+            "Kamu adalah Brand Safety Judge berbahasa Indonesia berbasis rubrik IndoSafety & netifier.\n"
+            f"Brand/Kampanye: {brand_desc}. {halal_note}\n"
+            f"Overlay teks: {overlays[:300]}\n"
+            f"Transkrip klip: {transcript[:1200]}\n\n"
+            "Nilai 3 boolean:\n"
+            "- topic_safety: false jika memuat topik dewasa/mesum/judi/kekerasan/ujaran kasar implisit maupun eksplisit.\n"
+            "- brand_relevance: false jika klaim/badge produk ditempel tanpa hubungan konteks sama sekali.\n"
+            "- narrative_completeness: false jika klip terpotong menggantung di tengah kalimat tanpa payoff.\n"
+            "Berikan reasons singkat jika ada boolean false."
+        )
+        llm_res = generate_structured_with_cascade(prompt, _JudgeOutput, timeout_sec=20)
+        if llm_res is not None:
+            merged_topic = topic_ok and llm_res.topic_safety
+            merged_brand = brand_ok and llm_res.brand_relevance
+            merged_narr = (not incomplete) and llm_res.narrative_completeness
+            return {
+                "topic_safety": merged_topic,
+                "brand_relevance": merged_brand,
+                "narrative_completeness": merged_narr,
+                "passed": merged_topic and merged_brand and merged_narr,
+                "reasons": list(dict.fromkeys([*reasons, *llm_res.reasons]))[:5],
+                "source": "llm",
+            }
+    except Exception as exc:
+        logger.info("Tier 2 LLM Judge fallback to heuristic (%s)", type(exc).__name__)
+
+    return result
+

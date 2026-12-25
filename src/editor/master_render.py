@@ -308,6 +308,7 @@ def master_render_clip(
     sfx_cues: list[SfxCue] | None = None,
     sponsor_mask_boxes: list[tuple[int, int, int, int]] | None = None,
     bleep_intervals: list[tuple[float, float]] | None = None,
+    upper_face_bottom_ratio: float = 0.0,
 ) -> Path:
     """
     Composite final 1080x1920 @ 30fps CFR clip following Creative Direction Bible:
@@ -529,9 +530,13 @@ def master_render_clip(
             )
         cur_v = next_v
 
-    # Frosted Hook Pill (0.0s .. 2.5s) with 180ms masked slide-up inside Safe Zone 2026 (x=120..900, y=294..470)
+    # Frosted Hook Pill (0.0s .. 2.5s) with 180ms masked slide-up inside Safe Zone 2026 (anti-face collision)
     hook_dur = min(2.5, dur)
     hook_y = int(SAFE_ZONE_2026["hook_y"])
+    if upper_face_bottom_ratio >= 0.14:
+        # Place pill in uncluttered upper safe band y=14%..22% (268..422px) or clear below face
+        avoid_y = min(460, int(round(upper_face_bottom_ratio * OUT_H)) + 16)
+        hook_y = 288 if upper_face_bottom_ratio > 0.24 else max(288, avoid_y)
     hook_x_max = int(SAFE_ZONE_2026.get("hook_x_max", 900))
     hook_span_w = max(300, hook_x_max - x_min)
     v_filters.append(
@@ -611,7 +616,8 @@ def master_render_clip(
     else:
         v_filters.append(f"{cur_v}format=yuv420p[v_final];")
 
-    # --- AUDIO FILTERGRAPH (-14 LUFS + Profanity Bleep/Mute + -8 to -10 dB Sidechain BGM Ducking) ---
+    # --- AUDIO FILTERGRAPH: 3-Step Deterministic 2-Pass Linear -14.0 LUFS (v3.1 Pillar 3) ---
+    # Step 1: Bleep/mute -> mix voice + ducked BGM + SFX with normalize=0 -> peak tame -> premix.wav (48 kHz)
     a_filters: list[str] = []
     if info.has_audio:
         bleep_chain = ""
@@ -630,17 +636,16 @@ def master_render_clip(
             "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
             f"{bleep_chain}"
             "afftdn=nf=-25,"
-            "equalizer=f=6000:t=q:w=2:g=-4,"
-            "loudnorm=I=-14:TP=-2.0:LRA=11[voice_norm];"
+            "equalizer=f=6000:t=q:w=2:g=-4[voice_clean];"
         )
     else:
         a_filters.append(
-            f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.3f}[voice_norm];"
+            f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.3f}[voice_clean];"
         )
 
     mix_streams: list[str] = []
     if bgm_idx is not None and info.has_audio:
-        a_filters.append("[voice_norm]asplit=2[v_out][v_sc];")
+        a_filters.append("[voice_clean]asplit=2[v_out][v_sc];")
         a_filters.append(
             f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.18[m_raw];"
@@ -654,9 +659,9 @@ def master_render_clip(
             f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume=0.32[m_solo];"
         )
-        mix_streams.extend(["[voice_norm]", "[m_solo]"])
+        mix_streams.extend(["[voice_clean]", "[m_solo]"])
     else:
-        mix_streams.append("[voice_norm]")
+        mix_streams.append("[voice_clean]")
 
     for s_num, (s_idx, scue) in enumerate(sfx_inputs):
         delay_ms = max(0, int(round(scue.time * 1000.0)))
@@ -668,20 +673,23 @@ def master_render_clip(
         )
         mix_streams.append(s_lbl)
 
-    # 4x oversampled True-Peak limiting keeps mixed BGM + SFX + AAC encodes safely <= -1.0 dBTP
-    tp_limiter = "aresample=192000,alimiter=limit=0.76:attack=3:release=60:level=disabled,aresample=48000"
+    pre_limiter = "alimiter=limit=-1.5dB:attack=5:release=50:level=false"
     if len(mix_streams) > 1:
         a_filters.append(
-            f"{''.join(mix_streams)}amix=inputs={len(mix_streams)}:duration=first:normalize=0,"
-            f"afade=t=in:st=0:d=0.03,{tp_limiter}[a_final]"
+            f"{''.join(mix_streams)}amix=inputs={len(mix_streams)}:duration=first:normalize=0:dropout_transition=0,"
+            f"afade=t=in:st=0:d=0.03,{pre_limiter}[a_premix]"
         )
     else:
         a_filters.append(
-            f"{mix_streams[0]}afade=t=in:st=0:d=0.03,{tp_limiter}[a_final]"
+            f"{mix_streams[0]}afade=t=in:st=0:d=0.03,{pre_limiter}[a_premix]"
         )
 
     filter_complex = "".join(v_filters) + "".join(a_filters)
     preset = os.getenv("FFMPEG_PRESET", "veryfast")
+    workdir.mkdir(parents=True, exist_ok=True)
+    tmp_video = workdir / f"{output_mp4.stem}_video.mp4"
+    premix_wav = workdir / f"{output_mp4.stem}_premix.wav"
+    mastered_m4a = workdir / f"{output_mp4.stem}_mastered.m4a"
 
     run_ffmpeg(
         [
@@ -690,8 +698,6 @@ def master_render_clip(
             filter_complex,
             "-map",
             "[v_final]",
-            "-map",
-            "[a_final]",
             "-r",
             "30",
             "-c:v",
@@ -706,18 +712,174 @@ def master_render_clip(
             "16M",
             "-pix_fmt",
             "yuv420p",
+            "-t",
+            f"{dur:.3f}",
+            str(tmp_video),
+            "-map",
+            "[a_premix]",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            "-t",
+            f"{dur:.3f}",
+            str(premix_wav),
+        ],
+        timeout=900,
+    )
+
+    # Step 2 & 3: Deterministic 2-Pass Linear -14.0 LUFS (-ar 48000 mandatory because loudnorm runs at 192 kHz internally)
+    norm_type = _master_audio_two_pass_linear(premix_wav, mastered_m4a)
+
+    # Final mux + video-scrub metadata hygiene
+    run_ffmpeg(
+        [
+            "-i",
+            str(tmp_video),
+            "-i",
+            str(mastered_m4a),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-map_metadata",
+            "-1",
+            "-fflags",
+            "+bitexact",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+            str(output_mp4),
+        ],
+        timeout=180,
+    )
+    try:
+        import json
+
+        sidecar = output_mp4.with_suffix(".loudnorm.json")
+        sidecar.write_text(json.dumps({"normalization_type": norm_type}), encoding="utf-8")
+    except Exception:
+        pass
+    return output_mp4
+
+
+def _parse_loudnorm_json(stderr_text: str) -> dict:
+    import json
+    import re
+
+    blocks = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr_text, flags=re.S)
+    if not blocks:
+        return {}
+    try:
+        return json.loads(blocks[-1])
+    except Exception:
+        return {}
+
+
+def _master_audio_two_pass_linear(premix_wav: Path, mastered_m4a: Path) -> str:
+    """
+    Run deterministic FFmpeg 2-pass linear loudnorm (I=-14.0, TP=-1.0, LRA=min(50, max(11, input_lra)), -ar 48000).
+    Returns Pass 2 `normalization_type` string ('linear' when successful, else 'dynamic'/'fallback').
+    """
+    import subprocess
+
+    pass1 = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(premix_wav),
+            "-af",
+            "loudnorm=I=-14.0:TP=-1.0:LRA=11:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    stats = _parse_loudnorm_json(pass1.stderr or "")
+
+    def _safe_float(val: object, default: float) -> float | None:
+        try:
+            f = float(str(val))
+            if math.isfinite(f):
+                return f
+        except Exception:
+            pass
+        return default
+
+    input_i = _safe_float(stats.get("input_i"), -99.0)
+    input_tp = _safe_float(stats.get("input_tp"), -10.0)
+    input_lra = _safe_float(stats.get("input_lra"), 11.0)
+    input_thresh = _safe_float(stats.get("input_thresh"), -34.0)
+    target_offset = _safe_float(stats.get("target_offset"), 0.0)
+
+    if input_i is None or input_i <= -70.0:
+        # Pure silence input — encode cleanly without crashing loudnorm
+        run_ffmpeg(
+            ["-i", str(premix_wav), "-ar", "48000", "-c:a", "aac", "-b:a", "192k", str(mastered_m4a)],
+            timeout=120,
+        )
+        return "silence"
+
+    lra_target = round(min(50.0, max(11.0, float(input_lra))), 2)
+    af_pass2 = (
+        f"loudnorm=I=-14.0:TP=-1.0:LRA={lra_target}:"
+        f"measured_I={input_i}:measured_TP={input_tp}:measured_LRA={input_lra}:"
+        f"measured_thresh={input_thresh}:offset={target_offset}:linear=true:print_format=json"
+    )
+    pass2 = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(premix_wav),
+            "-af",
+            af_pass2,
+            "-ar",
+            "48000",
             "-c:a",
             "aac",
             "-b:a",
             "192k",
-            "-ar",
-            "48000",
-            "-movflags",
-            "+faststart",
-            "-t",
-            f"{dur:.3f}",
-            str(output_mp4),
+            str(mastered_m4a),
         ],
-        timeout=900,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
-    return output_mp4
+    if pass2.returncode != 0:
+        run_ffmpeg(
+            [
+                "-i",
+                str(premix_wav),
+                "-af",
+                "loudnorm=I=-14.0:TP=-1.0:LRA=11",
+                "-ar",
+                "48000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                str(mastered_m4a),
+            ],
+            timeout=120,
+        )
+        return "fallback"
+
+    p2_stats = _parse_loudnorm_json(pass2.stderr or "")
+    norm_type = str(p2_stats.get("normalization_type") or "linear").strip().lower()
+    if norm_type != "linear":
+        logger.warning("Pass 2 loudnorm fell back from linear to '%s'", norm_type)
+    return norm_type
+

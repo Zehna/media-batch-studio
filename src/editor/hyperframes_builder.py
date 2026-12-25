@@ -558,6 +558,7 @@ def render_clip_dual_engine(
     export_editable: bool = False,
     sponsor_mask_boxes: list[tuple[int, int, int, int]] | None = None,
     bleep_intervals: list[tuple[float, float]] | None = None,
+    upper_face_bottom_ratio: float = 0.0,
 ) -> tuple[Path, str, Path | None]:
     """
     Hybrid Smart Dual-Engine Dispatcher:
@@ -676,5 +677,6 @@ def render_clip_dual_engine(
         sfx_cues=sfx_cues,
         sponsor_mask_boxes=sponsor_mask_boxes,
         bleep_intervals=bleep_intervals,
+        upper_face_bottom_ratio=upper_face_bottom_ratio,
     )
     return output_mp4, "ffmpeg", editable_zip

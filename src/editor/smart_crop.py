@@ -46,6 +46,48 @@ class SmartCropResult:
     scene_cuts: int
     layout_mode: str = "just_chatting_fullscreen"
     sponsor_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
+    upper_face_bottom_ratio: float = 0.0
+
+
+def _render_collab_grid_frame(
+    frame_bgr: np.ndarray,
+    panel_a: tuple[int, int, int, int],
+    panel_b: tuple[int, int, int, int],
+    out_w: int,
+    out_h: int,
+) -> np.ndarray:
+    """
+    Stack two strictly disjoint speaker panels from a 2x2 Discord/Zoom grid into 1080x1920
+    (no duplicate grid-on-grid, no right live-chat column, no stretch).
+    """
+    def _fit_panel(box: tuple[int, int, int, int], tw: int, th: int) -> np.ndarray:
+        x, y, bw, bh = box
+        h, w = frame_bgr.shape[:2]
+        x0 = max(0, min(w - 16, x))
+        y0 = max(0, min(h - 16, y))
+        x1 = min(w, x0 + max(16, bw))
+        y1 = min(h, y0 + max(16, bh))
+        crop = frame_bgr[y0:y1, x0:x1]
+        if crop.size == 0:
+            return np.zeros((th, tw, 3), dtype=np.uint8)
+        ch, cw = crop.shape[:2]
+        target_aspect = tw / max(1, th)
+        src_aspect = cw / max(1, ch)
+        if src_aspect > target_aspect:
+            new_w = int(round(ch * target_aspect))
+            off_x = (cw - new_w) // 2
+            crop = crop[:, off_x : off_x + new_w]
+        else:
+            new_h = int(round(cw / target_aspect))
+            off_y = max(0, int((ch - new_h) * 0.35))
+            crop = crop[off_y : off_y + new_h, :]
+        return cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+
+    half_h = (out_h - 4) // 2
+    top_p = _fit_panel(panel_a, out_w, half_h)
+    bot_p = _fit_panel(panel_b, out_w, out_h - half_h - 4)
+    divider = np.full((4, out_w, 3), 18, dtype=np.uint8)
+    return np.vstack([top_p, divider, bot_p])
 
 
 def detect_scene_cuts(video_path: Path, threshold: float = 27.0) -> list[int]:
@@ -371,8 +413,13 @@ def smart_reframe_video(
         and layout_info.cam_box is not None
         and layout_info.gameplay_box is not None
     )
+    use_collab_grid_split = (
+        framing_mode in {"auto_asd", "split_screen"}
+        and layout_info.layout_mode == "collab_grid_2x2"
+        and len(layout_info.collab_panels) >= 2
+    )
 
-    cuts = [] if (is_static_layout or use_gaming_cam_split) else detect_scene_cuts(input_video, threshold=scene_threshold)
+    cuts = [] if (is_static_layout or use_gaming_cam_split or use_collab_grid_split) else detect_scene_cuts(input_video, threshold=scene_threshold)
     cut_bounds = sorted({0, *[c for c in cuts if 0 < c < total_frames], total_frames})
     audio_rms = (
         np.ones(max(1, total_frames), dtype=np.float32)
@@ -550,6 +597,22 @@ def smart_reframe_video(
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
 
+    collab_pair: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None
+    if use_collab_grid_split and len(layout_info.collab_panels) >= 2:
+        # Score each disjoint panel by detected face count + mouth energy from Pass 1 samples
+        panel_scores: list[tuple[float, int]] = []
+        for p_idx, (px, py, pw, ph) in enumerate(layout_info.collab_panels):
+            score = 0.0
+            for _, faces in (shot_plans[0]["samples"] if shot_plans else []):
+                for fbox in faces:
+                    if px <= fbox.cx < px + pw and py <= fbox.cy < py + ph:
+                        score += 1.0 + fbox.mouth_energy
+            panel_scores.append((score, p_idx))
+        panel_scores.sort(reverse=True)
+        idx_a = panel_scores[0][1]
+        idx_b = panel_scores[1][1]
+        collab_pair = (layout_info.collab_panels[idx_a], layout_info.collab_panels[idx_b])
+
     frame_idx = 0
     try:
         while True:
@@ -572,6 +635,14 @@ def smart_reframe_video(
                     OUT_W,
                     OUT_H,
                     zoom=zoom,
+                )
+            elif use_collab_grid_split and collab_pair is not None:
+                out_frame = _render_collab_grid_frame(
+                    frame,
+                    collab_pair[0],
+                    collab_pair[1],
+                    OUT_W,
+                    OUT_H,
                 )
             elif is_split and p2 is not None:
                 top_panel = _crop_and_resize(frame, p1[0], p1[1], OUT_W, 958, zoom=1.0)
@@ -597,10 +668,21 @@ def smart_reframe_video(
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg smart_crop pipe failed: {err.decode(errors='ignore')[-400:]}")
 
+    # Estimate whether an upper-frame face sits in the Hook Pill zone (y=14%..24%)
+    upper_face_bottom = 0.0
+    if shot_plans and shot_plans[0]["samples"] and src_h > 0:
+        for _, faces in shot_plans[0]["samples"][:6]:
+            for fbox in faces:
+                top_r = max(0.0, (fbox.cy - fbox.h * 0.5) / src_h)
+                bot_r = min(1.0, (fbox.cy + fbox.h * 0.5) / src_h)
+                if top_r < 0.28 and bot_r > 0.14:
+                    upper_face_bottom = max(upper_face_bottom, bot_r)
+
     return SmartCropResult(
         output_video=output_video,
-        used_split_screen=any_split or use_gaming_cam_split,
+        used_split_screen=any_split or use_gaming_cam_split or use_collab_grid_split,
         scene_cuts=len(cuts),
         layout_mode=layout_info.layout_mode,
         sponsor_boxes=layout_info.sponsor_boxes,
+        upper_face_bottom_ratio=round(upper_face_bottom, 3),
     )

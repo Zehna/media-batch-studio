@@ -204,5 +204,8 @@ class PreFlightReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
     qa_scores: dict[str, float] = Field(default_factory=dict)
+    final_score: float = 0.0
+    critical_blockers: list[str] = Field(default_factory=list)
+    normalization_type: str = ""
     client_ready: bool = True
     contact_sheet_path: str | None = None

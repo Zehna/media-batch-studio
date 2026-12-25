@@ -18,7 +18,12 @@ logger = logging.getLogger(__name__)
 GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 MAX_CHUNK_BYTES = 20 * 1024 * 1024  # Safe under Groq 25 MB upload cap
-CHUNK_SECONDS = 1200  # 20 minutes per MP3 chunk
+CHUNK_SECONDS = 1200  # 20 minutes per audio chunk
+# Groq Free Tier limits updated Dec 14, 2026 (org-level): 10 RPM, 100 RPD, 1800s/hr, 7200s/day
+GROQ_FREE_RPM = 10
+GROQ_FREE_RPD = 100
+GROQ_FREE_HOURLY_SEC = 1800
+GROQ_FREE_DAILY_SEC = 7200
 
 
 def _probe_duration(path: Path) -> float:

@@ -440,8 +440,11 @@ def load_drive_assets(source: str, workdir: Path, extra_text: str = "") -> Drive
         for nested_url in nested_candidates:
             if nested_url in visited or fetched_nested >= 6:
                 continue
-            visited.add(nested_url)
             kind = "folder" if is_drive_folder_url(nested_url) else ("doc" if extract_google_doc_id(nested_url) else "file")
+            # Skip redundant nested videos/folders once we already have a primary video (saves multi-GB I/O)
+            if kind in {"file", "folder"} and assets.videos:
+                continue
+            visited.add(nested_url)
             nested_kinds.append(kind)
             nested_dir = input_dir / f"nested_{fetched_nested}"
             nested_dir.mkdir(parents=True, exist_ok=True)
@@ -449,6 +452,8 @@ def load_drive_assets(source: str, workdir: Path, extra_text: str = "") -> Drive
                 _download_single_remote(nested_url, nested_dir)
                 fetched_nested += 1
                 hop_fetched += 1
+                _extract_safe_zips(nested_dir)
+                assets = _classify_files(input_dir)
             except Exception as exc:
                 logger.warning(
                     "Nested Drive %s download skipped (%s: %s)",

@@ -151,7 +151,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Cache Static FFmpeg & Whisper
         uses: actions/cache@v4
@@ -159,7 +162,7 @@ jobs:
           path: |
             /tmp/studio_bin
             ~/.cache/huggingface
-          key: studio-prep-v1-${{ hashFiles('requirements.txt') }}
+          key: studio-prep-v2-${{ hashFiles('requirements.txt') }}
 
       - name: Ensure Fast Static FFmpeg
         run: |
@@ -173,10 +176,10 @@ jobs:
           fi
           echo "/tmp/studio_bin" >> "$GITHUB_PATH"
 
-      - name: Install Python Dependencies
+      - name: Install Python Dependencies (uv)
         run: |
-          pip install --quiet -r requirements.txt
-          pip install --quiet --no-deps scenedetect
+          uv pip install --system --quiet -r requirements.txt
+          uv pip install --system --quiet --no-deps scenedetect
           python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Prepare YouTube Cookies
@@ -337,7 +340,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - uses: actions/setup-node@v4
         if: inputs.render_engine != 'ffmpeg'
@@ -351,9 +357,9 @@ jobs:
             /tmp/studio_bin
             ~/.npm
             ~/.cache/hyperframes
-          key: studio-render-v1-${{ inputs.render_engine }}
+          key: studio-render-v2-${{ inputs.render_engine }}
 
-      - name: Ensure Static FFmpeg & Python Deps
+      - name: Ensure Static FFmpeg & Python Deps (uv)
         run: |
           mkdir -p /tmp/studio_bin
           if [ ! -x /tmp/studio_bin/ffmpeg ] || [ ! -x /tmp/studio_bin/ffprobe ]; then
@@ -364,8 +370,8 @@ jobs:
             rm -f /tmp/ffmpeg.tar.xz
           fi
           echo "/tmp/studio_bin" >> "$GITHUB_PATH"
-          pip install --quiet -r requirements.txt
-          pip install --quiet --no-deps scenedetect
+          uv pip install --system --quiet -r requirements.txt
+          uv pip install --system --quiet --no-deps scenedetect
           python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Ensure Chromium for HyperFrames Engine
