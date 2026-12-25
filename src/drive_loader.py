@@ -242,10 +242,58 @@ def _build_safe_inventory(root_dir: Path, nested_kinds: list[str] | None = None)
     return f"files=[{ext_part}] total={mb:.1f}MB{nested_part}"
 
 
+_UNSAFE_ARTIFACT_CHARS = re.compile(r'["\'<>:|*?&\r\n\x00-\x1f]')
+
+
+def _sanitize_artifact_filenames(root_dir: Path) -> None:
+    """
+    Rename files with GitHub Actions artifact-illegal or URL query-string characters
+    (e.g. `download?id=ABC&confirm=t&uuid=XYZ.mp4`) into safe cross-platform filenames.
+    """
+    import hashlib
+
+    for path in sorted(root_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        raw_name = path.name
+        if not _UNSAFE_ARTIFACT_CHARS.search(raw_name):
+            continue
+        ext = path.suffix.strip()
+        if not ext or _UNSAFE_ARTIFACT_CHARS.search(ext) or len(ext) > 12:
+            ext = ""
+            stem_raw = raw_name
+        else:
+            stem_raw = raw_name[: -len(path.suffix)]
+
+        base = stem_raw.split("?", 1)[0]
+        id_match = re.search(r"[?&]id=([A-Za-z0-9_-]{6,64})", raw_name)
+        safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-") or "asset"
+        if id_match:
+            safe_base = f"{safe_base[:48]}_{id_match.group(1)[:24]}"
+        else:
+            digest = hashlib.sha1(raw_name.encode("utf-8", errors="ignore")).hexdigest()[:8]
+            safe_base = f"{safe_base[:68]}_{digest}"
+        new_name = f"{safe_base}{ext}"
+        if new_name == raw_name:
+            continue
+        target = path.with_name(new_name)
+        counter = 1
+        while target.exists() and target != path:
+            target = path.with_name(f"{safe_base}_{counter}{ext}")
+            counter += 1
+        try:
+            path.rename(target)
+        except OSError:
+            pass
+
+
 def _classify_files(root_dir: Path) -> DriveAssets:
+    _sanitize_artifact_filenames(root_dir)
     if _sniff_and_normalize_unknown_files(root_dir):
         _extract_safe_zips(root_dir)
+        _sanitize_artifact_filenames(root_dir)
         _sniff_and_normalize_unknown_files(root_dir)
+    _sanitize_artifact_filenames(root_dir)
     assets = DriveAssets(raw_dir=root_dir)
     for path in sorted(root_dir.rglob("*")):
         if not path.is_file():

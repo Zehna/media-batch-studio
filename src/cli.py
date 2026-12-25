@@ -232,6 +232,47 @@ def cmd_prepare(args: argparse.Namespace) -> None:
                 if job.override_hook:
                     cue.hook_banner_text = job.override_hook.upper()[:48]
 
+            # Pre-slice planned clip segments so Stage 2 matrix only downloads small clips (~10-50MB)
+            # instead of multi-GB raw Drive folders (e.g. 9.6GB).
+            seg_dir = work_dir / "segments"
+            seg_dir.mkdir(parents=True, exist_ok=True)
+            for cue in clips:
+                seg_out = seg_dir / f"clip_{cue.clip_index:02d}.mp4"
+                seg_dur = max(1.5, cue.end_sec - cue.start_sec)
+                run_ffmpeg(
+                    [
+                        "-ss",
+                        f"{cue.start_sec:.3f}",
+                        "-i",
+                        str(main_video),
+                        "-t",
+                        f"{seg_dur:.3f}",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "18",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        str(seg_out),
+                    ]
+                )
+
+        extras_dir = work_dir / "media_extras"
+        extras_list = [*loaded.logos[:6], *loaded.bgm_files[:2]]
+        if extras_list:
+            extras_dir.mkdir(parents=True, exist_ok=True)
+            for extra_p in extras_list:
+                if extra_p.is_file() and extra_p.stat().st_size <= 50 * 1024 * 1024:
+                    dest = extras_dir / extra_p.name
+                    if not dest.exists():
+                        shutil.copy2(extra_p, dest)
+
         plan = UnifiedPlan(
             job=job,
             rules=rules,
@@ -292,18 +333,6 @@ def cmd_render(args: argparse.Namespace) -> None:
     if cue_sheet is None:
         raise RuntimeError(f"Clip index {args.clip_index} tidak ditemukan di plan.json")
 
-    src_video = Path(plan.source_video_path)
-    if not src_video.exists():
-        # Re-resolve from downloaded artifact dir
-        cands = sorted(
-            p
-            for p in (work_dir / "input").rglob("*")
-            if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
-        )
-        if not cands:
-            raise FileNotFoundError("Source video tidak ditemukan di work_dir/input")
-        src_video = cands[0]
-
     stage_dir = work_dir / f"stage_{cue_sheet.clip_index:02d}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     raw_seg = stage_dir / "01_segment.mp4"
@@ -312,29 +341,44 @@ def cmd_render(args: argparse.Namespace) -> None:
     ass_path = stage_dir / "04_captions.ass"
 
     seg_dur = max(1.5, cue_sheet.end_sec - cue_sheet.start_sec)
-    run_ffmpeg(
-        [
-            "-ss",
-            f"{cue_sheet.start_sec:.3f}",
-            "-i",
-            str(src_video),
-            "-t",
-            f"{seg_dur:.3f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "16",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            str(raw_seg),
-        ]
-    )
+    pre_seg = work_dir / "segments" / f"clip_{cue_sheet.clip_index:02d}.mp4"
+    if pre_seg.is_file() and pre_seg.stat().st_size > 1000:
+        shutil.copy2(pre_seg, raw_seg)
+    else:
+        src_video = Path(plan.source_video_path)
+        if not src_video.exists():
+            cands = sorted(
+                p
+                for p in (work_dir / "input").rglob("*")
+                if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+            )
+            if not cands:
+                raise FileNotFoundError("Segment pre-slice maupun source video tidak ditemukan di work_dir")
+            src_video = cands[0]
+
+        run_ffmpeg(
+            [
+                "-ss",
+                f"{cue_sheet.start_sec:.3f}",
+                "-i",
+                str(src_video),
+                "-t",
+                f"{seg_dur:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                str(raw_seg),
+            ]
+        )
 
     # Gate 1: Burned-In Caption Triage BEFORE Dead-Air Cut
     triage = detect_burned_captions_v4(raw_seg)
@@ -423,9 +467,11 @@ def cmd_render(args: argparse.Namespace) -> None:
 
     slug = _slugify(cue_sheet.title or cue_sheet.clip_id)
     out_mp4 = out_dir / f"clip_{cue_sheet.clip_index + 1:02d}_score{cue_sheet.viral_score}_{slug}.mp4"
+    extras_dir = work_dir / "media_extras"
     input_dir = work_dir / "input"
-    logos = sorted(p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".png", ".webp"})
-    bgms = sorted(p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac"})
+    search_root = extras_dir if extras_dir.is_dir() else input_dir
+    logos = sorted(p for p in search_root.rglob("*") if p.is_file() and p.suffix.lower() in {".png", ".webp"}) if search_root.is_dir() else []
+    bgms = sorted(p for p in search_root.rglob("*") if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac"}) if search_root.is_dir() else []
 
     rendered_mp4, used_engine, editable_zip = render_clip_dual_engine(
         reframed_video=reframed_seg,

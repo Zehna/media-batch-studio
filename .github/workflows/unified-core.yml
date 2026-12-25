@@ -269,7 +269,9 @@ jobs:
           name: studio-plan-${{ github.run_id }}
           path: |
             /tmp/job/plan.json
-            /tmp/job/input
+            /tmp/job/segments
+            /tmp/job/media_extras
+          if-no-files-found: ignore
           retention-days: 1
 
       - uses: actions/upload-artifact@v4
@@ -277,6 +279,40 @@ jobs:
           name: studio-meta-${{ github.run_id }}
           path: /tmp/job/plan.json
           retention-days: 1
+
+      - name: Notify Telegram Prepare Failed
+        if: failure() && inputs.chat_id != '' && inputs.status_msg_id != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            python3 - <<'PY' || true
+          import json, os, urllib.request
+          msg = (
+              "❌ Media Batch Studio gagal pada Stage 1 (Prepare / Upload Artifact).\n"
+              f"Lihat log: {os.environ['RUN_URL']}"
+          )
+          payload = json.dumps({
+              "chat_id": os.environ["CHAT_ID"],
+              "message_id": int(os.environ["STATUS_MSG_ID"]),
+              "text": msg,
+              "disable_web_page_preview": True,
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/editMessageText",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(req, timeout=10)
+          except Exception:
+              pass
+          PY
+          fi
 
       - name: Zero-Artifact /tmp/job Cleanup
         if: always()
@@ -458,6 +494,40 @@ jobs:
           while read -r AID; do
             [ -n "$AID" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${AID}" || true
           done
+
+      - name: Notify Telegram Publish Failed
+        if: failure() && inputs.chat_id != '' && inputs.status_msg_id != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            python3 - <<'PY' || true
+          import json, os, urllib.request
+          msg = (
+              "❌ Media Batch Studio gagal pada Stage 3 (Package / Publish).\n"
+              f"Lihat log: {os.environ['RUN_URL']}"
+          )
+          payload = json.dumps({
+              "chat_id": os.environ["CHAT_ID"],
+              "message_id": int(os.environ["STATUS_MSG_ID"]),
+              "text": msg,
+              "disable_web_page_preview": True,
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/editMessageText",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(req, timeout=10)
+          except Exception:
+              pass
+          PY
+          fi
 
       - name: Zero-Artifact /tmp/job Cleanup
         if: always()

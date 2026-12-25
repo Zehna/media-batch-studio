@@ -1468,4 +1468,39 @@ def test_pipeline_yml_migrated_to_unified_matrix_and_cli_parity(tmp_path: Path, 
     assert [w["word"] for w in plan["words"]] == ["Halo", "Kahf", "keren"]
     assert plan["clips"][0]["archetype"] == "documentary_calm"
     assert plan["clips"][0]["hook_banner_text"] == "HOOK CUSTOM PILIHAN"
+    assert (ok_work / "segments" / "clip_00.mp4").is_file()
+
+
+def test_drive_artifact_filename_sanitization_and_presliced_segments(tmp_path: Path) -> None:
+    """Regression: Drive redirect filenames with ?& must be sanitized and Stage 1 uploads segments instead of raw input."""
+    import yaml
+    from src.drive_loader import _classify_files
+
+    nested = tmp_path / "input" / "nested_0"
+    nested.mkdir(parents=True)
+    bad_mp4 = nested / "download?id=1YLc62PBGtrDaZmboe9rTw29kEWdC4vEy&confirm=t&uuid=cb066e63.mp4"
+    bad_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20_000)
+    bad_noext = nested / "download?id=2ABc99XYZ123456&confirm=t"
+    bad_noext.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20_000)
+
+    assets = _classify_files(tmp_path / "input")
+    assert len(assets.videos) == 2
+    for vp in assets.videos:
+        assert not any(ch in vp.name for ch in '?&=":<>|*\r\n')
+        assert vp.suffix == ".mp4"
+    assert len({vp.name for vp in assets.videos}) == 2
+
+    core_src = (PROJECT_ROOT / ".github" / "workflows" / "unified-core.yml").read_text(encoding="utf-8")
+    core_wf = yaml.safe_load(core_src)
+    prep_steps = core_wf["jobs"]["prepare"]["steps"]
+    upload_plan = next(
+        s for s in prep_steps
+        if s.get("uses") == "actions/upload-artifact@v4" and "studio-plan-" in s.get("with", {}).get("name", "")
+    )
+    upload_path = upload_plan["with"]["path"]
+    assert "/tmp/job/segments" in upload_path
+    assert "/tmp/job/media_extras" in upload_path
+    assert "/tmp/job/input" not in upload_path
+    assert "Notify Telegram Prepare Failed" in core_src
+    assert "Notify Telegram Publish Failed" in core_src
 
