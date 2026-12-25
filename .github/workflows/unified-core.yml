@@ -60,6 +60,33 @@ on:
       chat_id:
         type: string
         default: ""
+      preset_archetype:
+        type: string
+        default: ""
+      override_hook:
+        type: string
+        default: ""
+      typo_fixes:
+        type: string
+        default: ""
+      status_msg_id:
+        type: string
+        default: ""
+      miniapp_url:
+        type: string
+        default: ""
+      dispatch_ts:
+        type: string
+        default: ""
+      dispatch_sig:
+        type: string
+        default: ""
+      verify_security:
+        type: boolean
+        default: false
+      publish_social:
+        type: boolean
+        default: false
     secrets:
       GROQ_API_KEY:
         required: false
@@ -74,6 +101,24 @@ on:
       TELEGRAM_BOT_TOKEN:
         required: false
       ALLOWED_TELEGRAM_CHAT_ID:
+        required: false
+      DISPATCH_SHARED_SECRET:
+        required: false
+      THREADS_USER_ID:
+        required: false
+      THREADS_ACCESS_TOKEN:
+        required: false
+      IG_USER_ID:
+        required: false
+      IG_ACCESS_TOKEN:
+        required: false
+      CLOUDINARY_CLOUD_NAME:
+        required: false
+      CLOUDINARY_API_KEY:
+        required: false
+      CLOUDINARY_API_SECRET:
+        required: false
+      TIKTOK_COOKIES_B64:
         required: false
       YT_COOKIES:
         required: false
@@ -142,12 +187,42 @@ jobs:
             printf '%s\n' "$YT_COOKIES" > /tmp/yt_cookies.txt
           fi
 
+      - name: Mask Sensitive Dispatch Payload
+        shell: bash
+        env:
+          RAW_URL: ${{ inputs.source_url }}
+          RAW_BRIEF: ${{ inputs.brief_text }}
+          RAW_CHAT_ID: ${{ inputs.chat_id }}
+          RAW_SIG: ${{ inputs.dispatch_sig }}
+          RAW_STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+        run: |
+          set +x
+          for val in "$RAW_URL" "$RAW_CHAT_ID" "$RAW_SIG" "$RAW_STATUS_MSG_ID"; do
+            if [ -n "$val" ]; then
+              echo "::add-mask::$val"
+            fi
+          done
+          if [ -n "$RAW_BRIEF" ]; then
+            while IFS= read -r line; do
+              if [ "${#line}" -ge 4 ]; then
+                echo "::add-mask::$line"
+              fi
+            done <<< "$RAW_BRIEF"
+          fi
+
       - name: Ingest, Transcribe (Groq/Whisper) & Plan Clips
         id: prep
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_TELEGRAM_CHAT_ID: ${{ secrets.ALLOWED_TELEGRAM_CHAT_ID }}
+          DISPATCH_SHARED_SECRET: ${{ secrets.DISPATCH_SHARED_SECRET }}
+          DISPATCH_TS: ${{ inputs.dispatch_ts }}
+          DISPATCH_SIG: ${{ inputs.dispatch_sig }}
+          STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+          MINIAPP_URL: ${{ inputs.miniapp_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           COOKIES_FLAG=""
@@ -173,6 +248,13 @@ jobs:
             --export-editable "${{ inputs.export_editable }}" \
             --language "${{ inputs.language }}" \
             --mirror-telegram "${{ inputs.mirror_telegram }}" \
+            --preset-archetype "${{ inputs.preset_archetype }}" \
+            --override-hook "${{ inputs.override_hook }}" \
+            --typo-fixes "${{ inputs.typo_fixes }}" \
+            --status-msg-id "${{ inputs.status_msg_id }}" \
+            --miniapp-url "${{ inputs.miniapp_url }}" \
+            --verify-security "${{ inputs.verify_security }}" \
+            --publish-social "${{ inputs.publish_social }}" \
             --work-dir /tmp/job
 
       - name: Cleanup Staging Input Release Asset
@@ -196,9 +278,14 @@ jobs:
           path: /tmp/job/plan.json
           retention-days: 1
 
+      - name: Zero-Artifact /tmp/job Cleanup
+        if: always()
+        run: rm -rf /tmp/job /tmp/yt_cookies.txt
+
   render:
     name: Stage 2 - Render Clip #${{ matrix.clip_index }}
     needs: prepare
+    if: needs.prepare.outputs.clip_count != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -246,7 +333,7 @@ jobs:
           python -c "from rapidocr import RapidOCR; RapidOCR()" || true
 
       - name: Ensure Chromium for HyperFrames Engine
-        if: inputs.render_engine == 'hyperframes' || (inputs.render_engine == 'auto' && (inputs.pipeline_mode == 'campaign' || inputs.export_editable == true))
+        if: inputs.render_engine == 'hyperframes' || (inputs.render_engine == 'auto' && (inputs.pipeline_mode == 'campaign' || inputs.pipeline_mode == 'both' || inputs.export_editable == true))
         run: |
           npx --yes hyperframes browser ensure || true
 
@@ -258,6 +345,8 @@ jobs:
       - name: Dual-Engine Render Clip + Pre-Flight QA
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
         run: |
@@ -272,10 +361,14 @@ jobs:
           path: /tmp/job/out
           retention-days: 2
 
+      - name: Zero-Artifact /tmp/job Cleanup
+        if: always()
+        run: rm -rf /tmp/job
+
   publish:
     name: Stage 3 - Package & Publish
     needs: [prepare, render]
-    if: always() && needs.prepare.result == 'success'
+    if: always() && needs.prepare.result == 'success' && needs.render.result != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -290,12 +383,24 @@ jobs:
 
       - run: pip install --quiet pydantic requests google-genai pypdf python-docx
 
+      - name: Optional TikTok Uploader Setup
+        if: inputs.publish_social == true
+        env:
+          TIKTOK_COOKIES_B64: ${{ secrets.TIKTOK_COOKIES_B64 }}
+        run: |
+          if [ -n "$TIKTOK_COOKIES_B64" ]; then
+            pip install --quiet tiktok-uploader
+            python -m playwright install chromium
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           name: studio-meta-${{ github.run_id }}
           path: /tmp/job
 
       - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.clip_count != '0'
+        continue-on-error: true
         with:
           pattern: studio-out-${{ github.run_id }}-*
           merge-multiple: true
@@ -308,13 +413,24 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ALLOWED_TELEGRAM_CHAT_ID: ${{ secrets.ALLOWED_TELEGRAM_CHAT_ID }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          TIKTOK_COOKIES_B64: ${{ secrets.TIKTOK_COOKIES_B64 }}
           PUBLISH_WEBHOOK_URL: ${{ secrets.PUBLISH_WEBHOOK_URL }}
           PUBLISH_WEBHOOK_SECRET: ${{ secrets.PUBLISH_WEBHOOK_SECRET }}
+          STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+          MINIAPP_URL: ${{ inputs.miniapp_url }}
         run: |
+          mkdir -p /tmp/job/out
           python -m src.cli package \
             --work-dir /tmp/job \
             --out-dir /tmp/job/out \
-            --publish ${{ inputs.mirror_telegram }}
+            --publish ${{ inputs.mirror_telegram || inputs.publish_social }}
           cat /tmp/job/out/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish Release Clip Assets
@@ -342,3 +458,7 @@ jobs:
           while read -r AID; do
             [ -n "$AID" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${AID}" || true
           done
+
+      - name: Zero-Artifact /tmp/job Cleanup
+        if: always()
+        run: rm -rf /tmp/job

@@ -1342,3 +1342,130 @@ def test_heuristic_director_sanitizes_brief_caption_and_title() -> None:
     assert "pinjol" not in cue.caption_draft.lower()
     assert "@clipcloud_demo" in cue.caption_draft
     assert "#edukasi" in cue.caption_draft
+
+
+def test_pipeline_yml_migrated_to_unified_matrix_and_cli_parity(tmp_path: Path, monkeypatch) -> None:
+    """Verify pipeline.yml delegates to unified-core.yml, CLI stays lightweight for Stage 3, and prepare enforces HMAC/overrides."""
+    import argparse
+    import json
+    import sys
+    import yaml
+
+    wf_dir = PROJECT_ROOT / ".github" / "workflows"
+    pipeline_wf = yaml.safe_load((wf_dir / "pipeline.yml").read_text(encoding="utf-8"))
+    core_wf = yaml.safe_load((wf_dir / "unified-core.yml").read_text(encoding="utf-8"))
+    dispatch_wf = yaml.safe_load((wf_dir / "dispatch-clipcloud.yml").read_text(encoding="utf-8"))
+
+    # 1. Reusable workflow wiring & permissions match
+    assert pipeline_wf["jobs"]["run-matrix"]["uses"] == "./.github/workflows/unified-core.yml"
+    assert pipeline_wf["jobs"]["run-matrix"]["with"]["verify_security"] is True
+    assert pipeline_wf["jobs"]["run-matrix"]["with"]["publish_social"] is True
+    assert pipeline_wf["permissions"]["contents"] == "write"
+    assert pipeline_wf["permissions"]["actions"] == "write"
+    assert dispatch_wf["jobs"]["run-studio"]["uses"] == "./.github/workflows/unified-core.yml"
+    assert core_wf["jobs"]["render"]["if"] == "needs.prepare.outputs.clip_count != '0'"
+    assert "needs.render.result != 'cancelled'" in core_wf["jobs"]["publish"]["if"]
+
+    # 2. Fresh Python import of src.cli must not eagerly load cv2/numpy/rapidocr/faster_whisper
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, src.cli; "
+                "heavy = [m for m in ('cv2', 'numpy', 'rapidocr', 'faster_whisper', 'scenedetect') if m in sys.modules]; "
+                "assert not heavy, f'Unexpected heavy imports: {heavy}'; "
+                "print('LIGHTWEIGHT_OK')"
+            ),
+        ],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "LIGHTWEIGHT_OK" in probe.stdout
+
+    # 3. cmd_prepare enforces chat_id/HMAC when verify_security=True
+    from src import cli
+
+    monkeypatch.setenv("ALLOWED_TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("DISPATCH_SHARED_SECRET", "topsecret")
+    bad_args = argparse.Namespace(
+        source_url="https://example.com/v.mp4",
+        staging_asset="",
+        brief="",
+        chat_id="999999",
+        repo="Zehna/media-batch-studio",
+        cookies="",
+        pipeline_mode="auto",
+        clip_style_mode="viral",
+        render_engine="ffmpeg",
+        motion_level="clean",
+        framing="auto_asd",
+        subtitle_style="editorial",
+        max_clips=1,
+        duration_preset="standard",
+        auto_hook=True,
+        broll_enabled=False,
+        dead_air_cut=False,
+        export_editable=False,
+        language="auto",
+        mirror_telegram=False,
+        preset_archetype="",
+        override_hook="",
+        typo_fixes="",
+        status_msg_id="",
+        miniapp_url="",
+        verify_security=True,
+        dispatch_ts=str(int(time.time())),
+        dispatch_sig="deadbeef",
+        publish_social=False,
+        dry_run=True,
+        work_dir=str(tmp_path / "sec_job"),
+    )
+    try:
+        cli.cmd_prepare(bad_args)
+        raise AssertionError("Expected PermissionError for unauthorized chat_id")
+    except PermissionError:
+        pass
+
+    # 4. cmd_prepare applies valid HMAC, typo_fixes, preset_archetype, and override_hook
+    src_dir = tmp_path / "src_ok"
+    src_dir.mkdir()
+    vid = src_dir / "sample.mp4"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "color=c=0x111827:s=640x360:r=30:d=5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", str(vid),
+        ]
+    )
+    ts_now = str(int(time.time()))
+    src_str = str(src_dir)
+    sig_ok = hmac.new(b"topsecret", f"123456:{ts_now}:{src_str}".encode(), hashlib.sha256).hexdigest()
+    monkeypatch.setattr(
+        "src.cli.transcribe_audio_smart",
+        lambda *a, **kw: [
+            WordToken(word="Halo", start=0.2, end=0.6),
+            WordToken(word="Kaf", start=0.7, end=1.1),
+            WordToken(word="keren", start=1.2, end=1.8),
+        ],
+    )
+    ok_work = tmp_path / "ok_job"
+    ok_args = argparse.Namespace(**vars(bad_args))
+    ok_args.source_url = src_str
+    ok_args.chat_id = "123456"
+    ok_args.dispatch_ts = ts_now
+    ok_args.dispatch_sig = sig_ok
+    ok_args.preset_archetype = "documentary_calm"
+    ok_args.override_hook = "Hook Custom Pilihan"
+    ok_args.typo_fixes = "Kaf -> Kahf"
+    ok_args.work_dir = str(ok_work)
+    cli.cmd_prepare(ok_args)
+
+    plan = json.loads((ok_work / "plan.json").read_text(encoding="utf-8"))
+    assert [w["word"] for w in plan["words"]] == ["Halo", "Kahf", "keren"]
+    assert plan["clips"][0]["archetype"] == "documentary_calm"
+    assert plan["clips"][0]["hook_banner_text"] == "HOOK CUSTOM PILIHAN"
+

@@ -166,6 +166,12 @@ class JobSpec(BaseModel):
     export_editable: bool = False
     language: str = "auto"
     mirror_telegram: bool = True
+    preset_archetype: str = ""
+    override_hook: str = ""
+    typo_fixes: str = ""
+    status_msg_id: str = ""
+    miniapp_url: str = ""
+    publish_social: bool = False
 
 
 class UnifiedPlan(BaseModel):

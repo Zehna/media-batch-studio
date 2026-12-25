@@ -5,13 +5,14 @@ import re
 from difflib import SequenceMatcher
 from pathlib import Path
 
-import cv2
-import numpy as np
+from typing import TYPE_CHECKING
 
-from src.editor.brand_safety import BrandSafetyReport, audit_brand_safety
 from src.editor.ffprobe_utils import measure_loudness, probe_media
 from src.models import CampaignRules, DirectorCueSheet, PreFlightReport, ThreadPostPlan, WordToken
 from src.style_presets import SAFE_ZONE_2026
+
+if TYPE_CHECKING:
+    from src.editor.brand_safety import BrandSafetyReport
 
 
 def _find_forbidden(text: str, forbidden_words: list[str]) -> list[str]:
@@ -65,6 +66,9 @@ def generate_qa_contact_sheet(video_path: Path, out_png: Path) -> Path | None:
     """
     if not video_path.exists():
         return None
+    import cv2
+    import numpy as np
+
     cap = cv2.VideoCapture(str(video_path))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
@@ -336,6 +340,8 @@ def validate_clip(
     # Stage 3 Brand Safety Gate (ID/EN strict badwords + 5s proximity + halal check)
     safety = brand_safety_report
     if safety is None:
+        from src.editor.brand_safety import audit_brand_safety
+
         overlay_list = [caption_text]
         if cue_sheet:
             overlay_list.append(cue_sheet.hook_banner_text)

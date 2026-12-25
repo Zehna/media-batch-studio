@@ -11,35 +11,30 @@ import sys
 from pathlib import Path
 
 from plugins.publishers.registry import dispatch_publish_webhook
-from src.director import (
-    _deterministic_glossary_repair,
-    _extract_top_keywords,
-    direct_multi_clips,
-    proofread_transcript_and_hook,
-)
-from src.editor.broll_fetcher import fetch_and_prepare_broll
-from src.editor.brand_safety import audit_brand_safety
-from src.editor.burned_captions import detect_burned_captions_v4
 from src.editor.ffprobe_utils import probe_media, run_ffmpeg
-from src.editor.hyperframes_builder import render_clip_dual_engine
-from src.editor.kinetic_captions import generate_kinetic_ass
-from src.editor.silence_cut import cut_dead_air, remap_timestamp
-from src.editor.smart_crop import smart_reframe_video
-from src.models import BRollCue, DirectorCueSheet, JobSpec, SfxCue, UnifiedPlan, ZoomCue
+from src.models import DirectorCueSheet, JobSpec, UnifiedPlan
 from src.publishers.ig_pub import is_ig_configured, publish_ig_reel
 from src.publishers.notifier import (
+    ProgressTracker,
+    send_telegram_document,
     send_telegram_message,
+    send_telegram_result_card,
     send_telegram_video_fallback,
 )
 from src.publishers.threads_pub import is_threads_configured, publish_threads_chain, publish_threads_video
 from src.publishers.tiktok_pub import is_tiktok_configured, publish_tiktok_video
 from src.rule_parser import parse_campaign_rules
-from src.security import REDACTOR, setup_safe_logging
+from src.security import (
+    REDACTOR,
+    setup_safe_logging,
+    verify_allowed_chat_id,
+    verify_dispatch_hmac,
+)
 from src.stt_router import transcribe_audio_smart
-from src.style_presets import get_archetype, get_font_pairing, get_palette
+from src.style_presets import ARCHETYPES, get_archetype, get_font_pairing, get_palette
 from src.thread_generator import generate_thread_posts
 from src.unified_loader import unified_load_assets
-from src.validator import validate_clip, validate_thread
+from src.validator import validate_thread
 
 
 def _str_to_bool(v: str | bool) -> bool:
@@ -68,6 +63,8 @@ def _resolve_logo(logos: list[Path], preferred_name: str | None) -> Path | None:
 
 
 def _remap_clip_cues(cue_sheet: DirectorCueSheet, kept_intervals: list[tuple[float, float]]):
+    from src.editor.silence_cut import remap_timestamp
+
     start = cue_sheet.start_sec
     new_zooms = [
         z.model_copy(update={"time": m})
@@ -87,103 +84,203 @@ def _remap_clip_cues(cue_sheet: DirectorCueSheet, kept_intervals: list[tuple[flo
     return new_zooms, new_brolls, new_sfx
 
 
+def _apply_typo_fixes_safe(words: list, typo_spec: str) -> list:
+    if not words or not (typo_spec or "").strip():
+        return words
+    from src.main import apply_typo_fixes
+
+    return apply_typo_fixes(words, typo_spec)
+
+
 def cmd_prepare(args: argparse.Namespace) -> None:
+    from src.director import _deterministic_glossary_repair, direct_multi_clips
+
     setup_safe_logging()
-    work_dir = Path(args.work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    assets_dir = _project_root() / "assets"
-    available_luts = [p.name for p in sorted((assets_dir / "luts").glob("*.cube"))]
+    REDACTOR.register(args.source_url)
+    REDACTOR.register(args.brief)
+    REDACTOR.register(args.chat_id)
 
-    job = JobSpec(
-        source_url=args.source_url,
-        staging_asset=args.staging_asset,
-        brief_text=args.brief,
+    verify_security = bool(getattr(args, "verify_security", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    status_msg_id = str(getattr(args, "status_msg_id", "") or os.getenv("STATUS_MSG_ID", "")).strip()
+    miniapp_url = str(getattr(args, "miniapp_url", "") or os.getenv("MINIAPP_URL", "")).strip()
+    preset_archetype = str(getattr(args, "preset_archetype", "") or "").strip()
+    override_hook = str(getattr(args, "override_hook", "") or "").strip()
+    typo_fixes = str(getattr(args, "typo_fixes", "") or "").strip()
+    publish_social = bool(getattr(args, "publish_social", False))
+
+    tracker = ProgressTracker(
         chat_id=args.chat_id,
-        pipeline_mode=args.pipeline_mode,
-        clip_style_mode=args.clip_style_mode,
-        render_engine=args.render_engine,
-        motion_level=args.motion_level,
-        framing=args.framing,
-        subtitle_style=args.subtitle_style,
-        max_clips=args.max_clips,
-        duration_preset=args.duration_preset,
-        auto_hook=args.auto_hook,
-        broll_enabled=args.broll_enabled,
-        dead_air_cut=args.dead_air_cut,
-        export_editable=args.export_editable,
-        language=args.language,
-        mirror_telegram=args.mirror_telegram,
+        status_msg_id=status_msg_id,
+        enabled=(not dry_run) and bool(args.chat_id and status_msg_id and os.getenv("TELEGRAM_BOT_TOKEN")),
+        mode_label=args.pipeline_mode or "auto",
     )
+    cur_stage, cur_pct = 0, 22
 
-    loaded = unified_load_assets(
-        source_url=job.source_url,
-        workdir=work_dir,
-        extra_text=job.brief_text,
-        staging_asset=job.staging_asset,
-        repo=args.repo,
-        cookies_path=args.cookies or None,
-    )
-    req_mode = "clip" if job.pipeline_mode in {"multi_clip", "clip"} else (
-        "both" if job.pipeline_mode == "campaign" and loaded.videos else job.pipeline_mode
-    )
-    rules = parse_campaign_rules(
-        brief_docs=loaded.brief_docs,
-        telegram_brief=job.brief_text,
-        logo_files=loaded.logos,
-        requested_mode=req_mode if req_mode in {"clip", "thread", "both", "auto"} else "auto",
-        available_luts=available_luts,
-    )
+    try:
+        if verify_security:
+            allowed_raw = os.getenv("ALLOWED_TELEGRAM_CHAT_ID", "")
+            if not verify_allowed_chat_id(args.chat_id, allowed_raw):
+                raise PermissionError("Unauthorized chat_id")
+            shared_secret = os.getenv("DISPATCH_SHARED_SECRET", "").strip()
+            disp_ts = str(getattr(args, "dispatch_ts", "") or os.getenv("DISPATCH_TS", "")).strip()
+            disp_sig = str(getattr(args, "dispatch_sig", "") or os.getenv("DISPATCH_SIG", "")).strip()
+            if not verify_dispatch_hmac(args.chat_id, disp_ts, args.source_url, disp_sig, shared_secret):
+                raise PermissionError("Invalid dispatch signature")
 
-    main_video = loaded.videos[0] if loaded.videos else None
-    if main_video is None and rules.mode != "thread":
-        raise FileNotFoundError("Tidak ditemukan video sumber valid di input.")
+        work_dir = Path(args.work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        assets_dir = _project_root() / "assets"
+        available_luts = [p.name for p in sorted((assets_dir / "luts").glob("*.cube"))]
 
-    words = []
-    v_info = probe_media(main_video) if main_video else None
-    if main_video and v_info and v_info.has_audio:
-        words = transcribe_audio_smart(
-            main_video,
-            language=job.language,
-            total_duration=v_info.duration,
-            workdir=work_dir,
-            brand_glossary=rules.brand_glossary,
+        job = JobSpec(
+            source_url=args.source_url,
+            staging_asset=args.staging_asset,
+            brief_text=args.brief,
+            chat_id=args.chat_id,
+            pipeline_mode=args.pipeline_mode,
+            clip_style_mode=args.clip_style_mode,
+            render_engine=args.render_engine,
+            motion_level=args.motion_level,
+            framing=args.framing,
+            subtitle_style=args.subtitle_style,
+            max_clips=args.max_clips,
+            duration_preset=args.duration_preset,
+            auto_hook=args.auto_hook,
+            broll_enabled=args.broll_enabled,
+            dead_air_cut=args.dead_air_cut,
+            export_editable=args.export_editable,
+            language=args.language,
+            mirror_telegram=args.mirror_telegram,
+            preset_archetype=preset_archetype,
+            override_hook=override_hook,
+            typo_fixes=typo_fixes,
+            status_msg_id=status_msg_id,
+            miniapp_url=miniapp_url,
+            publish_social=publish_social,
         )
-        words = _deterministic_glossary_repair(words, rules.brand_glossary)
 
-    clips: list[DirectorCueSheet] = []
-    if main_video and v_info and rules.mode != "thread":
-        if job.pipeline_mode == "campaign":
-            job_single = job.model_copy(update={"max_clips": 1})
-            clips = direct_multi_clips(words, max(1.0, v_info.duration), rules, job_single)
+        cur_stage, cur_pct = 1, 28
+        tracker.update(cur_stage, cur_pct, detail="Mengunduh brief & video...", eta_hint="~2 menit")
+        loaded = unified_load_assets(
+            source_url=job.source_url,
+            workdir=work_dir,
+            extra_text=job.brief_text,
+            staging_asset=job.staging_asset,
+            repo=args.repo,
+            cookies_path=args.cookies or None,
+        )
+
+        cur_stage, cur_pct = 2, 38
+        tracker.update(cur_stage, cur_pct, detail="Membaca ketentuan brief...", eta_hint="~1.5 menit")
+        req_mode = "clip" if job.pipeline_mode in {"multi_clip", "clip"} else (
+            "both" if job.pipeline_mode == "campaign" and loaded.videos else job.pipeline_mode
+        )
+        rules = parse_campaign_rules(
+            brief_docs=loaded.brief_docs,
+            telegram_brief=job.brief_text,
+            logo_files=loaded.logos,
+            requested_mode=req_mode if req_mode in {"clip", "thread", "both", "auto"} else "auto",
+            available_luts=available_luts,
+        )
+        tracker.mode_label = rules.mode
+
+        main_video = loaded.videos[0] if loaded.videos else None
+        if main_video is None and rules.mode != "thread":
+            raise FileNotFoundError("Tidak ditemukan video sumber valid di input.")
+
+        words = []
+        v_info = probe_media(main_video) if main_video else None
+        if main_video and v_info and v_info.has_audio:
+            cur_stage, cur_pct = 2, 46
+            tracker.update(
+                cur_stage,
+                cur_pct,
+                detail=(
+                    f"Scout audio {int(v_info.duration // 60)}m (multi-window Whisper)..."
+                    if v_info.duration > 240
+                    else "Transkripsi audio Whisper..."
+                ),
+                eta_hint="~2 menit" if v_info.duration > 240 else "~1 menit",
+            )
+            words = transcribe_audio_smart(
+                main_video,
+                language=job.language,
+                total_duration=v_info.duration,
+                workdir=work_dir,
+                brand_glossary=rules.brand_glossary,
+            )
+            words = _deterministic_glossary_repair(words, rules.brand_glossary)
+            if job.typo_fixes:
+                words = _apply_typo_fixes_safe(words, job.typo_fixes)
+
+        clips: list[DirectorCueSheet] = []
+        if main_video and v_info and rules.mode != "thread":
+            if job.pipeline_mode == "campaign":
+                job_single = job.model_copy(update={"max_clips": 1})
+                clips = direct_multi_clips(words, max(1.0, v_info.duration), rules, job_single)
+            else:
+                clips = direct_multi_clips(words, max(1.0, v_info.duration), rules, job)
+
+            for cue in clips:
+                if job.preset_archetype and job.preset_archetype in ARCHETYPES:
+                    cue.archetype = job.preset_archetype
+                    prof = get_archetype(job.preset_archetype)
+                    cue.palette_name = prof.default_palette
+                    cue.font_pairing = prof.default_font_pairing
+                    cue.color_lut = get_palette(prof.default_palette).lut_file
+                if job.override_hook:
+                    cue.hook_banner_text = job.override_hook.upper()[:48]
+
+        plan = UnifiedPlan(
+            job=job,
+            rules=rules,
+            video_title=loaded.video_title,
+            video_duration=v_info.duration if v_info else 0.0,
+            video_width=v_info.width if v_info else 1080,
+            video_height=v_info.height if v_info else 1920,
+            video_fps=v_info.fps if v_info else 30.0,
+            has_audio=v_info.has_audio if v_info else False,
+            source_video_path=str(main_video) if main_video else "",
+            words=words,
+            clips=clips,
+        )
+        (work_dir / "plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+
+        if clips:
+            tracker.update(
+                3,
+                60,
+                detail=f"Menjalankan render matrix paralel ({len(clips)} klip)...",
+                eta_hint="~1–3 menit",
+            )
         else:
-            clips = direct_multi_clips(words, max(1.0, v_info.duration), rules, job)
+            tracker.update(5, 85, detail="Menyiapkan draft thread...", eta_hint="~30 detik")
 
-    plan = UnifiedPlan(
-        job=job,
-        rules=rules,
-        video_title=loaded.video_title,
-        video_duration=v_info.duration if v_info else 0.0,
-        video_width=v_info.width if v_info else 1080,
-        video_height=v_info.height if v_info else 1920,
-        video_fps=v_info.fps if v_info else 30.0,
-        has_audio=v_info.has_audio if v_info else False,
-        source_video_path=str(main_video) if main_video else "",
-        words=words,
-        clips=clips,
-    )
-    (work_dir / "plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
-
-    gh_out = os.getenv("GITHUB_OUTPUT")
-    if gh_out:
-        indices = [c.clip_index for c in clips]
-        with open(gh_out, "a", encoding="utf-8") as f:
-            f.write(f"matrix={json.dumps(indices)}\n")
-            f.write(f"clip_count={len(clips)}\n")
-            f.write(f"video_title={loaded.video_title.replace(chr(10), ' ')}\n")
-            f.write(f"has_thread={'true' if rules.mode in {'thread', 'both'} else 'false'}\n")
+        gh_out = os.getenv("GITHUB_OUTPUT")
+        if gh_out:
+            indices = [c.clip_index for c in clips]
+            with open(gh_out, "a", encoding="utf-8") as f:
+                f.write(f"matrix={json.dumps(indices)}\n")
+                f.write(f"clip_count={len(clips)}\n")
+                f.write(f"video_title={loaded.video_title.replace(chr(10), ' ')}\n")
+                f.write(f"has_thread={'true' if rules.mode in {'thread', 'both'} else 'false'}\n")
+    except Exception as exc:
+        tracker.fail(cur_stage, cur_pct, f"Tahap prepare gagal ({type(exc).__name__}).")
+        raise
 
 
 def cmd_render(args: argparse.Namespace) -> None:
+    from src.director import proofread_transcript_and_hook
+    from src.editor.broll_fetcher import fetch_and_prepare_broll
+    from src.editor.brand_safety import audit_brand_safety
+    from src.editor.burned_captions import detect_burned_captions_v4
+    from src.editor.hyperframes_builder import render_clip_dual_engine
+    from src.editor.kinetic_captions import generate_kinetic_ass
+    from src.editor.silence_cut import cut_dead_air
+    from src.editor.smart_crop import smart_reframe_video
+    from src.validator import validate_clip
+
     setup_safe_logging()
     work_dir = Path(args.work_dir)
     out_dir = Path(args.out_dir)
@@ -271,11 +368,17 @@ def cmd_render(args: argparse.Namespace) -> None:
     )
     if cut_words:
         cut_words, proof_hook, proof_badges = proofread_transcript_and_hook(cut_words, plan.rules)
-        if plan.job.auto_hook and proof_hook:
+        if plan.job.typo_fixes:
+            cut_words = _apply_typo_fixes_safe(cut_words, plan.job.typo_fixes)
+        if plan.job.override_hook:
+            cue_sheet.hook_banner_text = plan.job.override_hook.upper()[:48]
+        elif plan.job.auto_hook and proof_hook:
             cue_sheet.hook_banner_text = proof_hook[:52]
         if proof_badges:
             cue_sheet.product_spec_badges = proof_badges[:3]
             cue_sheet.spec_badge_text = cue_sheet.product_spec_badges[0]
+    elif plan.job.override_hook:
+        cue_sheet.hook_banner_text = plan.job.override_hook.upper()[:48]
 
     crop_res = smart_reframe_video(
         cut_seg,
@@ -445,36 +548,146 @@ def cmd_package(args: argparse.Namespace) -> None:
     (out_dir / "captions.txt").write_text("\n".join(cap_lines), encoding="utf-8")
     (out_dir / "summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # Optional Open Webhook & Telegram mirror notification
+    # Optional Open Webhook, Social Publishers & Telegram mirror notification
     if args.publish and not args.dry_run:
         plan_obj = UnifiedPlan.model_validate(plan_data)
         chat_id = (plan_obj.job.chat_id or os.getenv("ALLOWED_TELEGRAM_CHAT_ID", "").split(",")[0]).strip()
+        miniapp_url = (plan_obj.job.miniapp_url or os.getenv("MINIAPP_URL", "")).strip()
+        has_tg = bool(chat_id and os.getenv("TELEGRAM_BOT_TOKEN"))
+        tracker = ProgressTracker(
+            chat_id=chat_id,
+            status_msg_id=plan_obj.job.status_msg_id or os.getenv("STATUS_MSG_ID", ""),
+            enabled=has_tg and bool(plan_obj.job.status_msg_id or os.getenv("STATUS_MSG_ID")),
+            mode_label=plan_obj.rules.mode,
+        )
+        tracker.update(6, 94, detail="Validasi & publikasi hasil...", eta_hint="Hampir selesai")
+
+        published_any = False
+        publish_errors: list[str] = []
+
+        if plan_obj.job.publish_social and plan_obj.job.mirror_telegram and has_tg:
+            canon_zip = out_dir / "editable_project.zip"
+            if canon_zip.is_file():
+                send_telegram_document(
+                    chat_id,
+                    canon_zip,
+                    "📦 Open Studio Project — ekstrak & jalankan: npx hyperframes preview",
+                )
+
         for c in plan_obj.clips:
             rep = reports.get(c.clip_index, {})
             mp4_name = rep.get("mp4_name")
-            if mp4_name and (out_dir / mp4_name).is_file():
-                mp4_file = out_dir / mp4_name
-                dispatch_publish_webhook(mp4_file, c.caption_draft, rep)
-                if plan_obj.job.mirror_telegram and chat_id and os.getenv("TELEGRAM_BOT_TOKEN"):
-                    if rep.get("passed", True):
-                        send_telegram_video_fallback(chat_id, mp4_file, c.caption_draft)
-                    else:
+            if not (mp4_name and (out_dir / mp4_name).is_file()):
+                continue
+            mp4_file = out_dir / mp4_name
+            used_engine = rep.get("used_engine", plan_obj.job.render_engine)
+            if not rep.get("passed", True):
+                publish_errors.extend(rep.get("errors", []))
+                if plan_obj.job.mirror_telegram and has_tg:
+                    send_telegram_video_fallback(
+                        chat_id,
+                        mp4_file,
+                        "⚠️ Pre-Flight Validator menahan auto-post "
+                        f"({c.clip_id}):\n- "
+                        + "\n- ".join(rep.get("errors", []))
+                        + f"\n\nDraft caption:\n{c.caption_draft}",
+                    )
+                continue
+
+            dispatch_publish_webhook(mp4_file, c.caption_draft, rep)
+            if plan_obj.job.publish_social:
+                links: list[str] = []
+                if "ig_reels" in plan_obj.rules.platform_targets and is_ig_configured():
+                    try:
+                        ig_url = publish_ig_reel(mp4_file, c.caption_draft)
+                        links.append(f"IG Reels: {ig_url}")
+                        published_any = True
+                    except Exception as exc:
+                        publish_errors.append(f"IG Reels failed ({type(exc).__name__})")
+                        if has_tg:
+                            send_telegram_video_fallback(
+                                chat_id, mp4_file, f"IG Reels fallback ({c.clip_id}):\n\n{c.caption_draft}"
+                            )
+
+                if "threads" in plan_obj.rules.platform_targets and plan_obj.rules.mode == "clip" and is_threads_configured():
+                    try:
+                        th_url = publish_threads_video(mp4_file, c.caption_draft)
+                        links.append(f"Threads Video: {th_url}")
+                        published_any = True
+                    except Exception as exc:
+                        publish_errors.append(f"Threads video failed ({type(exc).__name__})")
+
+                tiktok_sent = False
+                if "tiktok" in plan_obj.rules.platform_targets:
+                    if is_tiktok_configured():
+                        tt_res = publish_tiktok_video(mp4_file, c.caption_draft, work_dir)
+                        if tt_res.published and tt_res.url:
+                            links.append(f"TikTok: {tt_res.url}")
+                            published_any = True
+                            tiktok_sent = True
+                        elif has_tg:
+                            send_telegram_video_fallback(
+                                chat_id,
+                                mp4_file,
+                                f"TikTok Fallback ({c.clip_id} / {tt_res.fallback_reason}):\n\n{c.caption_draft}",
+                            )
+                            tiktok_sent = True
+                    elif has_tg:
                         send_telegram_video_fallback(
                             chat_id,
                             mp4_file,
-                            f"⚠️ QA Gate Flagged:\n- " + "\n- ".join(rep.get("errors", [])) + f"\n\n{c.caption_draft}",
+                            f"MP4 9:16 siap-post ({c.clip_id}):\n\n{c.caption_draft}",
                         )
+                        tiktok_sent = True
+
+                if not links and not tiktok_sent and has_tg:
+                    send_telegram_video_fallback(
+                        chat_id,
+                        mp4_file,
+                        f"Video 9:16 siap-post ({c.clip_id}):\n\n{c.caption_draft}",
+                    )
+                elif links and has_tg:
+                    send_telegram_message(
+                        chat_id,
+                        f"✅ Clip {c.clip_id} selesai & dipublikasikan:\n" + "\n".join(links),
+                    )
+                if has_tg:
+                    send_telegram_result_card(
+                        chat_id=chat_id,
+                        title=f"Selesai · {c.clip_id} Lolos Pre-Flight QA ({used_engine})",
+                        caption=c.caption_draft,
+                        miniapp_url=miniapp_url,
+                    )
+            elif plan_obj.job.mirror_telegram and has_tg:
+                send_telegram_video_fallback(chat_id, mp4_file, c.caption_draft)
 
         if plan_obj.rules.mode in {"thread", "both"}:
             t_plan = generate_thread_posts(plan_obj.rules, plan_obj.words)
             t_rep = validate_thread(t_plan, plan_obj.rules)
             if t_rep.passed and is_threads_configured():
                 try:
-                    publish_threads_chain(t_plan.posts)
-                except Exception:
-                    pass
-            elif t_plan.posts and plan_obj.job.mirror_telegram and chat_id:
-                send_telegram_message(chat_id, "Draft Thread siap-post:\n\n" + "\n\n---\n\n".join(t_plan.posts))
+                    th_link = publish_threads_chain(t_plan.posts)
+                    published_any = True
+                    if has_tg:
+                        send_telegram_message(chat_id, f"✅ Thread dipublikasikan: {th_link}")
+                except Exception as exc:
+                    publish_errors.append(f"Threads chain failed ({type(exc).__name__})")
+                    if t_plan.posts and has_tg:
+                        send_telegram_message(
+                            chat_id,
+                            "Draft Thread siap-post:\n\n" + "\n\n---\n\n".join(t_plan.posts),
+                        )
+            elif t_plan.posts and plan_obj.job.mirror_telegram and has_tg:
+                send_telegram_message(
+                    chat_id,
+                    "Draft Thread siap-post (Threads API belum diset):\n\n"
+                    + "\n\n---\n\n".join(t_plan.posts),
+                )
+
+        if publish_errors and not published_any and not mp4s:
+            tracker.fail(6, 94, "Publikasi selesai dengan peringatan.")
+        else:
+            tracker.finish()
 
 
 def cmd_run_all(args: argparse.Namespace) -> None:
@@ -525,10 +738,20 @@ def main() -> int:
         p.add_argument("--export-editable", type=_str_to_bool, default=False)
         p.add_argument("--language", default="auto")
         p.add_argument("--mirror-telegram", type=_str_to_bool, default=True)
+        p.add_argument("--preset-archetype", default="")
+        p.add_argument("--override-hook", default="")
+        p.add_argument("--typo-fixes", default="")
+        p.add_argument("--status-msg-id", default="")
+        p.add_argument("--miniapp-url", default="")
+        p.add_argument("--verify-security", type=_str_to_bool, default=False)
+        p.add_argument("--dispatch-ts", default="")
+        p.add_argument("--dispatch-sig", default="")
+        p.add_argument("--publish-social", type=_str_to_bool, default=False)
         p.add_argument("--work-dir", default="/tmp/job")
 
     p_prep = sub.add_parser("prepare")
     add_common(p_prep)
+    p_prep.add_argument("--dry-run", type=_str_to_bool, default=False)
     p_prep.set_defaults(func=cmd_prepare)
 
     p_ren = sub.add_parser("render")
